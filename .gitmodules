@@ -1,0 +1,6 @@
+[submodule "vendor/ffgl-rs"]
+	path = vendor/ffgl-rs
+	url = https://github.com/wday/ffgl-rs.git
+[submodule "vendor/ffgl"]
+	path = vendor/ffgl
+	url = https://github.com/resolume/ffgl.git

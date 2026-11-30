@@ -1,0 +1,115 @@
+{
+  "plugins": [
+    {
+      "name": "voronoi_reactive",
+      "display_name": "Voronoi Reactive",
+      "type": "isf",
+      "shader": "shaders/voronoi_reactive.fs",
+      "dll": "voronoi_reactive.dll"
+    },
+    {
+      "name": "delay_core",
+      "display_name": "Delay Core (shared lib)",
+      "type": "rust",
+      "crate": "delay-core",
+      "dll": "delay_core.dll",
+      "shared_lib": true
+    },
+    {
+      "name": "delay_write",
+      "display_name": "Delay Write",
+      "type": "rust",
+      "crate": "delay-write",
+      "dll": "delay_write.dll"
+    },
+    {
+      "name": "delay_tap",
+      "display_name": "Delay Tap",
+      "type": "rust",
+      "crate": "delay-tap",
+      "dll": "delay_tap.dll"
+    },
+    {
+      "name": "transform_3d",
+      "display_name": "Transform 3D",
+      "type": "rust",
+      "crate": "transform-3d",
+      "dll": "transform_3d.dll"
+    },
+    {
+      "name": "logistic_feedback",
+      "type": "rust",
+      "crate": "logistic-feedback",
+      "dll": "logistic_feedback.dll"
+    },
+    {
+      "name": "channel_displace",
+      "type": "rust",
+      "crate": "channel-displace",
+      "dll": "channel_displace.dll"
+    },
+    {
+      "name": "slew_limiter",
+      "type": "rust",
+      "crate": "slew-limiter",
+      "dll": "slew_limiter.dll"
+    },
+    {
+      "name": "flow_euler",
+      "display_name": "Euler Soup",
+      "type": "isf",
+      "shader": "shaders/flow_euler.fs",
+      "dll": "flow_euler.dll"
+    },
+    {
+      "name": "wavefolder",
+      "display_name": "Wavefolder",
+      "type": "isf",
+      "shader": "shaders/wavefolder.fs",
+      "dll": "wavefolder.dll"
+    },
+    {
+      "name": "motion_studies",
+      "display_name": "Motion Studies",
+      "type": "isf",
+      "shader": "shaders/motion_studies.fs",
+      "dll": "motion_studies.dll"
+    },
+    {
+      "name": "sdf_rhythmus",
+      "display_name": "SDF Rhythmus",
+      "type": "isf",
+      "shader": "shaders/sdf_rhythmus.fs",
+      "dll": "sdf_rhythmus.dll"
+    },
+    {
+      "name": "diagonal_combs",
+      "display_name": "Diagonal Combs",
+      "type": "isf",
+      "shader": "shaders/diagonal_combs.fs",
+      "dll": "diagonal_combs.dll"
+    },
+    {
+      "name": "varispeed_core",
+      "display_name": "Varispeed Core (shared lib)",
+      "type": "rust",
+      "crate": "varispeed-core",
+      "dll": "varispeed_core.dll",
+      "shared_lib": true
+    },
+    {
+      "name": "varispeed_write",
+      "display_name": "Varispeed Write",
+      "type": "rust",
+      "crate": "varispeed-write",
+      "dll": "varispeed_write.dll"
+    },
+    {
+      "name": "varispeed_read",
+      "display_name": "Varispeed Read",
+      "type": "rust",
+      "crate": "varispeed-read",
+      "dll": "varispeed_read.dll"
+    }
+  ]
+}
