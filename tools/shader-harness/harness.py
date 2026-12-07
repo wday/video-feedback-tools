@@ -21,15 +21,29 @@ Controls:
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 
-import moderngl
-import pygame
-from PIL import Image
+try:
+    import moderngl
+except ImportError:  # pragma: no cover - optional for --list / unit tests
+    moderngl = None
+
+try:
+    import pygame
+except ImportError:  # pragma: no cover - optional for --pipe / --list / unit tests
+    pygame = None
+
+try:
+    from PIL import Image
+except ImportError:  # pragma: no cover - optional for unit tests
+    Image = None
 
 # Default resolution
 WIDTH, HEIGHT = 800, 600
+MAX_INCLUDE_DEPTH = 16
+MAX_EXPANDED_SHADER_BYTES = 1_048_576  # 1 MiB cap against diamond include amplification
 
 # Fullscreen quad (two triangles)
 QUAD_VERTICES = [
@@ -104,25 +118,80 @@ def discover_shaders(project_root):
     return shaders
 
 
-def _expand_includes(src, base_dir):
+def _expand_includes(
+    src,
+    base_dir,
+    allowed_root=None,
+    _stack=(),
+    _max_depth=MAX_INCLUDE_DEPTH,
+    _budget=None,
+):
     """Expand `//#include "relpath"` directives (relative to the including file).
 
-    A plain-comment marker so raw GLSL still parses if unprocessed. Recursive, so
-    an included file may itself include, so shaders can share code without
-    copy-paste.
+    Enforces root containment (no escaping `allowed_root`), active-stack cycle
+    detection, maximum nesting depth, and a shared total output byte budget so
+    diamond include DAGs cannot trigger exponential memory exhaustion.
     """
-    import re
+    resolved_base = Path(base_dir).resolve()
+    if allowed_root is None:
+        proj_root = find_project_root().resolve()
+        allowed_root = (
+            proj_root if resolved_base.is_relative_to(proj_root) else resolved_base
+        )
+    else:
+        allowed_root = Path(allowed_root).resolve()
+
+    if _budget is None:
+        src_bytes = len(src.encode("utf-8"))
+        if src_bytes > MAX_EXPANDED_SHADER_BYTES:
+            raise ValueError(
+                f"Shader source exceeds {MAX_EXPANDED_SHADER_BYTES} byte limit"
+            )
+        _budget = [MAX_EXPANDED_SHADER_BYTES - src_bytes]
 
     def repl(m):
-        inc = (base_dir / m.group(1)).resolve()
-        return _expand_includes(inc.read_text(), inc.parent)
+        raw_rel = m.group(1)
+        if "\x00" in raw_rel or Path(raw_rel).is_absolute():
+            raise ValueError(f"Absolute or invalid shader include path: {raw_rel!r}")
+        if len(_stack) >= _max_depth:
+            raise ValueError(
+                f"Shader include depth limit ({_max_depth}) exceeded at {raw_rel!r}"
+            )
+        inc = (resolved_base / raw_rel).resolve()
+        if not inc.is_relative_to(allowed_root):
+            raise ValueError(
+                f"Shader include {raw_rel!r} escapes allowed root {allowed_root}"
+            )
+        if inc in _stack:
+            chain = " -> ".join(str(p) for p in (*_stack, inc))
+            raise ValueError(f"Cyclic shader include detected: {chain}")
+        inc_text = inc.read_text(encoding="utf-8")
+        _budget[0] -= len(inc_text.encode("utf-8"))
+        if _budget[0] < 0:
+            raise ValueError(
+                f"Expanded shader source exceeds {MAX_EXPANDED_SHADER_BYTES} byte limit"
+            )
+        return _expand_includes(
+            inc_text,
+            inc.parent,
+            allowed_root=allowed_root,
+            _stack=(*_stack, inc),
+            _max_depth=_max_depth,
+            _budget=_budget,
+        )
 
     return re.sub(r'^[ \t]*//#include\s+"([^"]+)"[ \t]*$', repl, src, flags=re.M)
 
 
-def load_shader_source(path):
+def load_shader_source(path, allowed_root=None):
     """Load a fragment shader, expanding includes and upgrading 150 → 330."""
-    src = _expand_includes(Path(path).read_text(), Path(path).parent)
+    shader_path = Path(path).resolve()
+    src = _expand_includes(
+        shader_path.read_text(encoding="utf-8"),
+        shader_path.parent,
+        allowed_root=allowed_root,
+        _stack=(shader_path,),
+    )
     # ModernGL requires 330 core; our shaders use 150 which is compatible
     src = src.replace("#version 150", "#version 330")
     return src
@@ -501,10 +570,19 @@ def main():
             print(f"  {key:40s} {path}")
         return
 
+    if args.width <= 0 or args.height <= 0:
+        parser.error("--width and --height must be positive integers")
+    if args.fps <= 0:
+        parser.error("--fps must be a positive integer")
+    if moderngl is None or Image is None:
+        raise RuntimeError("moderngl and Pillow are required to run shader-harness")
+
     # Init GL context
     if args.pipe:
         ctx = moderngl.create_context(standalone=True)
     else:
+        if pygame is None:
+            raise RuntimeError("pygame is required for interactive mode")
         pygame.init()
         pygame.font.init()
         pygame.display.set_mode(

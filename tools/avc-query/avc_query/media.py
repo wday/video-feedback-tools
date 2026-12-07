@@ -112,7 +112,13 @@ def _alpha_pix_fmts() -> frozenset:
 
 def _run(cmd: list[str]) -> str:
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        r = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
         return r.stdout + r.stderr
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -131,7 +137,13 @@ def probe(wsl_path: str) -> dict | None:
         wsl_path,
     ]
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        r = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
     except (OSError, subprocess.SubprocessError):
         return None
     if r.returncode != 0 or not r.stdout.strip():
@@ -296,7 +308,7 @@ def ffmpeg_cmd(m: Media, opts: ConvertOpts) -> list[str]:
     w, h = crop_dims(m, opts)
     out = output_path(m, opts)
 
-    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", m.wsl_path]
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", m.wsl_path]
 
     if (w, h) != (m.width, m.height):
         vf = f"crop={w}:{h}" if opts.fit == "crop" else f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
@@ -327,6 +339,17 @@ def convert_all(media: list[Media], opts: ConvertOpts) -> dict:
     if not todo:
         return {"converted": 0, "failed": 0, "skipped": 0, "results": []}
 
+    seen_outputs: dict[str, str] = {}
+    for m in todo:
+        out = output_path(m, opts)
+        norm_out = os.path.normcase(os.path.abspath(out))
+        prev = seen_outputs.get(norm_out)
+        if prev is not None and prev != m.file_path:
+            raise ValueError(
+                f"Output path collision: {prev!r} and {m.file_path!r} both write to {out!r}"
+            )
+        seen_outputs[norm_out] = m.file_path
+
     if opts.dry_run:
         for m in todo:
             print(_shell(ffmpeg_cmd(m, opts)))
@@ -348,7 +371,12 @@ def convert_all(media: list[Media], opts: ConvertOpts) -> dict:
     def work(m: Media):
         cmd = ffmpeg_cmd(m, opts)
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+            )
         except (OSError, subprocess.SubprocessError) as e:
             return m, 1, str(e)
         return m, r.returncode, (r.stderr or "").strip()

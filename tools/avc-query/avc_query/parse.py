@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as expat
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -50,9 +51,28 @@ class Source:
     file: str = ""
 
 
+def safe_fromstring(data: bytes | str) -> ET.Element:
+    """Parse XML while rejecting DOCTYPE and ENTITY declarations (XXE / entity bombs)."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    checker = expat.ParserCreate()
+
+    def _forbid(*_args):
+        raise ValueError("XML DOCTYPE and ENTITY declarations are forbidden in .avc files")
+
+    checker.StartDoctypeDeclHandler = _forbid
+    checker.EntityDeclHandler = _forbid
+    checker.UnparsedEntityDeclHandler = _forbid
+    checker.ExternalEntityRefHandler = _forbid
+    try:
+        checker.Parse(raw, True)
+    except expat.ExpatError as exc:
+        raise ET.ParseError(str(exc)) from exc
+
+    return ET.fromstring(raw)
+
+
 def parse_avc(path: str | Path) -> tuple[list[Block], list[Source]]:
-    tree = ET.parse(path)
-    root = tree.getroot()
+    root = safe_fromstring(Path(path).read_bytes())
 
     blocks: list[Block] = []
     sources: list[Source] = []
@@ -116,34 +136,39 @@ def expand_params(blocks: list[Block]) -> list[Param]:
 # -- tree walk ----------------------------------------------------------------
 
 
-def _walk(el, ctx: dict, blocks: list[Block], sources: list[Source]):
-    tag = el.tag
+def _walk(root, initial_ctx: dict, blocks: list[Block], sources: list[Source]):
+    """Iterative pre-order walk so deeply nested XML cannot hit RecursionError."""
+    stack: list[tuple[ET.Element, dict]] = [(root, initial_ctx)]
+    while stack:
+        el, ctx = stack.pop()
+        tag = el.tag
 
-    if tag == "Layer":
-        ctx = {**ctx, "scope": "layer", "layer": _int(el.get("layerIndex"))}
-    elif tag == "Clip":
-        name_p = el.find('./Params/Param[@name="Name"]')
-        clip_name = name_p.get("value", "") if name_p is not None else ""
-        ctx = {
-            **ctx,
-            "scope": "clip",
-            "clip": clip_name,
-            "col": _int(el.get("columnIndex")),
-            "layer": _int(el.get("layerIndex", str(ctx.get("layer", -1)))),
-        }
+        if tag == "Layer":
+            ctx = {**ctx, "scope": "layer", "layer": _int(el.get("layerIndex"))}
+        elif tag == "Clip":
+            name_p = el.find('./Params/Param[@name="Name"]')
+            clip_name = name_p.get("value", "") if name_p is not None else ""
+            ctx = {
+                **ctx,
+                "scope": "clip",
+                "clip": clip_name,
+                "col": _int(el.get("columnIndex")),
+                "layer": _int(el.get("layerIndex", str(ctx.get("layer", -1)))),
+            }
 
-    # Extract blocks and sources from VideoTrack
-    if tag == "VideoTrack":
-        chain = el.find("RenderPass")  # RenderPassChain container
-        if chain is not None:
-            _extract_chain(chain, ctx, blocks)
-        # VideoSource lives under VideoTrack → PrimarySource
-        for vs in el.iter("VideoSource"):
-            _extract_source(vs, ctx, sources)
-        return  # don't recurse further
+        # Extract blocks and sources from VideoTrack
+        if tag == "VideoTrack":
+            chain = el.find("RenderPass")  # RenderPassChain container
+            if chain is not None:
+                _extract_chain(chain, ctx, blocks)
+            # VideoSource lives under VideoTrack → PrimarySource
+            for vs in el.iter("VideoSource"):
+                _extract_source(vs, ctx, sources)
+            continue  # don't descend further
 
-    for child in el:
-        _walk(child, ctx, blocks, sources)
+        children = list(el)
+        for child in reversed(children):
+            stack.append((child, ctx))
 
 
 # -- OSC path construction ----------------------------------------------------

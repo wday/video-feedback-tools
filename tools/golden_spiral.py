@@ -72,12 +72,16 @@ def canonical_arcs(n: int) -> list[Arc]:
 
 def pole(iters: int = 64) -> tuple[float, float]:
     """The eye of the spiral (arc centers converge to it)."""
+    if iters < 1:
+        raise ValueError("iters must be >= 1")
     a = canonical_arcs(iters)[-1]
     return (a.cx, a.cy)
 
 
 def sample_arc(arc: Arc, steps: int) -> list[tuple[float, float]]:
     """Polyline approximation of an arc (bulletproof for rendering / point sets)."""
+    if steps < 1:
+        raise ValueError("steps must be >= 1")
     return [
         (
             arc.cx + arc.r * math.cos(arc.a0 + (arc.a1 - arc.a0) * t / steps),
@@ -125,6 +129,8 @@ ORIGINS: dict[str, Origin] = {
 
 def apply_origin(x: float, y: float, W: int, H: int, o: Origin) -> tuple[float, float]:
     """frame px (bottom-left, y up)  ->  host convention."""
+    if W <= 0 or H <= 0:
+        raise ValueError(f"Frame dimensions must be positive, got {W}x{H}")
     yv = (H - y) if o.y_down else y
     centered = o.centered or o.space == "norm11"
     if centered:
@@ -142,6 +148,8 @@ def apply_origin(x: float, y: float, W: int, H: int, o: Origin) -> tuple[float, 
 def origin_scale(W: int, H: int, o: Origin) -> tuple[float, float]:
     """Per-axis px->space factor (for converting a radius). Note: when W != H a
     circle becomes an ellipse in a normalized space, hence separate rx, ry."""
+    if W <= 0 or H <= 0:
+        raise ValueError(f"Frame dimensions must be positive, got {W}x{H}")
     if o.space == "px":
         return (1.0, 1.0)
     if o.space == "norm01":
@@ -349,6 +357,13 @@ def main() -> None:
             print(f"  {name:<16} space={o.space:<7} "
                   f"y_down={str(o.y_down):<5} centered={o.centered or o.space=='norm11'}")
         return
+
+    if args.width <= 0 or args.height <= 0:
+        raise SystemExit("error: --width and --height must be positive integers")
+    if args.steps < 1:
+        raise SystemExit("error: --steps must be >= 1")
+    if args.arcs < 0:
+        raise SystemExit("error: --arcs must be >= 0")
 
     cfg = Config(
         frame_w=args.width, frame_h=args.height, fit=args.fit, margin=args.margin,

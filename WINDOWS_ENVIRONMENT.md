@@ -24,7 +24,7 @@ so you never need to leave your WSL shell.
 
 1. **Scoop** (package manager — no admin required):
    ```powershell
-   irm get.scoop.sh | iex
+   irm https://get.scoop.sh | iex
    ```
 
 2. **Rustup via scoop:**

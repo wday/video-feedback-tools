@@ -29,8 +29,9 @@
     const fpsEl = document.getElementById('fps');
     const errorEl = document.getElementById('error-overlay');
 
-    // WebGL context
-    const gl = canvas.getContext('webgl', { alpha: false, premultipliedAlpha: false });
+    // Prefer WebGL 2 (native derivatives + float targets), falling back to WebGL 1.
+    const ctxOpts = { alpha: false, premultipliedAlpha: false };
+    const gl = canvas.getContext('webgl2', ctxOpts) || canvas.getContext('webgl', ctxOpts);
     if (!gl) { document.body.textContent = 'WebGL not supported'; throw new Error('No WebGL'); }
 
     const renderer = new interactiveShaderFormat.Renderer(gl);
@@ -38,8 +39,8 @@
     // --- Resize ---
     function resize() {
       const dpr = window.devicePixelRatio || 1;
-      canvas.width = Math.round(window.innerWidth * dpr);
-      canvas.height = Math.round(window.innerHeight * dpr);
+      canvas.width = Math.max(1, Math.round(window.innerWidth * dpr));
+      canvas.height = Math.max(1, Math.round(window.innerHeight * dpr));
       gl.viewport(0, 0, canvas.width, canvas.height);
     }
     window.addEventListener('resize', resize);
@@ -56,27 +57,76 @@
 
       for (const inp of inputs) {
         const name = inp.NAME;
+        const label = inp.LABEL || name;
         if (inp.TYPE === 'float') {
-          const def = preserve[name] !== undefined ? preserve[name] : (inp.DEFAULT ?? inp.MIN ?? 0);
+          const min = inp.MIN ?? 0;
+          const max = inp.MAX ?? 1;
+          const def = typeof preserve[name] === 'number' ? preserve[name] : (inp.DEFAULT ?? min);
           guiParams[name] = def;
-          gui.add(guiParams, name, inp.MIN ?? 0, inp.MAX ?? 1)
-            .step((inp.MAX - inp.MIN) / 200)
+          gui.add(guiParams, name, min, max)
+            .name(label)
+            .step(max > min ? (max - min) / 200 : 0.01)
             .onChange(v => renderer.setValue(name, v));
           renderer.setValue(name, def);
+        } else if (inp.TYPE === 'long') {
+          const values = Array.isArray(inp.VALUES) && inp.VALUES.length > 0 ? inp.VALUES : [0];
+          const labels = Array.isArray(inp.LABELS) ? inp.LABELS : [];
+          const options = {};
+          for (let i = 0; i < values.length; i++) {
+            const key = labels[i] !== undefined ? String(labels[i]) : String(values[i]);
+            options[key] = values[i];
+          }
+          const def = preserve[name] !== undefined && values.includes(Number(preserve[name]))
+            ? Number(preserve[name])
+            : (inp.DEFAULT ?? values[0]);
+          guiParams[name] = def;
+          gui.add(guiParams, name, options)
+            .name(label)
+            .onChange(v => renderer.setValue(name, Number(v)));
+          renderer.setValue(name, Number(def));
         } else if (inp.TYPE === 'color') {
           const saved = preserve[name];
-          const def = saved !== undefined ? saved
+          const def = (saved && typeof saved === 'object') ? saved
             : inp.DEFAULT ? { r: inp.DEFAULT[0], g: inp.DEFAULT[1], b: inp.DEFAULT[2] } : { r: 1, g: 1, b: 1 };
           guiParams[name] = def;
           gui.addColor(guiParams, name)
+            .name(label)
             .onChange(v => renderer.setValue(name, [v.r, v.g, v.b, 1.0]));
           renderer.setValue(name, [def.r, def.g, def.b, 1.0]);
         } else if (inp.TYPE === 'bool') {
-          const def = preserve[name] !== undefined ? preserve[name] : (inp.DEFAULT ?? false);
+          const def = typeof preserve[name] === 'boolean' ? preserve[name] : Boolean(inp.DEFAULT ?? false);
           guiParams[name] = def;
           gui.add(guiParams, name)
+            .name(label)
             .onChange(v => renderer.setValue(name, v));
           renderer.setValue(name, def);
+        } else if (inp.TYPE === 'event') {
+          guiParams[name] = () => {
+            if (typeof renderer.triggerEvent === 'function') {
+              renderer.triggerEvent(name);
+            } else {
+              renderer.setValue(name, true);
+              requestAnimationFrame(() => renderer.setValue(name, false));
+            }
+          };
+          gui.add(guiParams, name).name(label);
+          renderer.setValue(name, false);
+        } else if (inp.TYPE === 'point2D') {
+          const min = Array.isArray(inp.MIN) ? inp.MIN : [0, 0];
+          const max = Array.isArray(inp.MAX) ? inp.MAX : [1, 1];
+          const saved = Array.isArray(preserve[name]) ? preserve[name] : null;
+          const def = saved || (Array.isArray(inp.DEFAULT) ? inp.DEFAULT.slice(0, 2) : [0.5, 0.5]);
+          guiParams[name] = def;
+          const proxy = { x: def[0], y: def[1] };
+          gui.add(proxy, 'x', min[0], max[0]).name(`${label} X`).onChange(v => {
+            def[0] = v;
+            renderer.setValue(name, [def[0], def[1]]);
+          });
+          gui.add(proxy, 'y', min[1], max[1]).name(`${label} Y`).onChange(v => {
+            def[1] = v;
+            renderer.setValue(name, [def[0], def[1]]);
+          });
+          renderer.setValue(name, [def[0], def[1]]);
         }
       }
     }
@@ -91,7 +141,11 @@
 
     // --- Snapshot current param values for preservation ---
     function snapshotParams() {
-      return { ...guiParams };
+      const out = {};
+      for (const [k, v] of Object.entries(guiParams)) {
+        if (typeof v !== 'function') out[k] = v;
+      }
+      return out;
     }
 
     // --- Load shader ---

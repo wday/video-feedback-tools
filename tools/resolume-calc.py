@@ -32,11 +32,10 @@ def offset_for_cell(scale: float, col: int, row: int) -> tuple[float, float]:
 
 
 def grid_size(scale: float) -> tuple[int, int]:
-    cols = round(1 / scale)
-    rows = round(1 / scale * COMP_W / COMP_H)
-    # Simpler: just tile evenly
-    cols = int(1 / scale)
-    rows = int(1 / scale)
+    if scale <= 0:
+        raise ValueError(f"scale must be > 0, got {scale}")
+    cols = max(1, int(1 / scale))
+    rows = max(1, int(1 / scale))
     return cols, rows
 
 
@@ -91,8 +90,7 @@ def cmd_offset(args):
 def cmd_tile(args):
     """Print positions for tiling the full composition at given scale."""
     scale = args.scale
-    cols = int(1 / scale)
-    rows = int(1 / scale)
+    cols, rows = grid_size(scale)
     print(f"Tile {cols}x{rows} at scale {scale}:")
     print()
     for row in range(rows):
@@ -102,6 +100,7 @@ def cmd_tile(args):
 
 
 def main():
+    global COMP_W, COMP_H
     parser = argparse.ArgumentParser(description="Resolume offset calculator")
     parser.add_argument("--width", type=int, default=COMP_W, help="Composition width")
     parser.add_argument("--height", type=int, default=COMP_H, help="Composition height")
@@ -124,7 +123,8 @@ def main():
 
     args = parser.parse_args()
 
-    global COMP_W, COMP_H
+    if args.width <= 0 or args.height <= 0:
+        parser.error("--width and --height must be positive integers")
     if args.width != COMP_W or args.height != COMP_H:
         COMP_W = args.width
         COMP_H = args.height
@@ -132,6 +132,9 @@ def main():
     if args.cmd is None:
         parser.print_help()
         sys.exit(1)
+
+    if getattr(args, "scale", 1.0) <= 0:
+        parser.error("scale must be > 0")
 
     {"grid": cmd_grid, "corner": cmd_corner, "offset": cmd_offset, "tile": cmd_tile}[args.cmd](args)
 

@@ -15,14 +15,20 @@ MAC_OUT="$PROJECT_DIR/build/macos"
 RESOLUME_DIR="${RESOLUME_DIR:-$HOME/Documents/Resolume Avenue/Extra Effects}"
 
 NAME="${1:?Usage: deploy-mac.sh <plugin_name>}"
+if [[ ! "$NAME" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "==> ERROR: invalid plugin name '$NAME'" >&2
+    exit 1
+fi
 
-read -r STEM SHARED < <(python3 -c "
+read -r STEM SHARED < <(python3 -c '
 import json, sys
-p = {p['name']: p for p in json.load(open('$REGISTRY'))['plugins']}.get('$NAME')
+reg_path, name = sys.argv[1], sys.argv[2]
+with open(reg_path, encoding="utf-8") as fh:
+    p = {p["name"]: p for p in json.load(fh)["plugins"]}.get(name)
 if not p:
-    sys.exit('Unknown plugin: $NAME')
-print(p['dll'].removesuffix('.dll'), int(p.get('shared_lib', False)))
-")
+    sys.exit(f"Unknown plugin: {name}")
+print(p["dll"].removesuffix(".dll"), int(p.get("shared_lib", False)))
+' "$REGISTRY" "$NAME")
 
 # STEM names what gets replaced in Extra Effects below; refuse anything unexpected.
 if [[ ! "$STEM" =~ ^[a-z0-9_]+$ ]]; then
@@ -39,8 +45,10 @@ fi
 mkdir -p "$RESOLUME_DIR"
 
 if [ "$SHARED" = "1" ]; then
-    cp "$LIB" "$RESOLUME_DIR/lib$STEM.dylib"
-    codesign --force -s - "$RESOLUME_DIR/lib$STEM.dylib" 2>/dev/null
+    DEST_DYLIB="$RESOLUME_DIR/lib$STEM.dylib"
+    cp "$LIB" "$DEST_DYLIB"
+    install_name_tool -id "@loader_path/lib$STEM.dylib" "$DEST_DYLIB"
+    codesign --force -s - "$DEST_DYLIB"
     echo "==> Deployed lib$STEM.dylib (shared core) to $RESOLUME_DIR/"
     exit 0
 fi
@@ -48,12 +56,13 @@ fi
 # A previous deploy is moved aside into the build tree, never deleted in place.
 BUNDLE="$RESOLUME_DIR/$STEM.bundle"
 if [ -e "$BUNDLE" ]; then
-    REPLACED="$MAC_OUT/replaced/$(date +%Y%m%d-%H%M%S)"
-    mkdir -p "$REPLACED"
+    mkdir -p "$MAC_OUT/replaced"
+    REPLACED="$(mktemp -d "$MAC_OUT/replaced/$(date +%Y%m%d-%H%M%S)-XXXX")"
     mv "$BUNDLE" "$REPLACED/"
 fi
 mkdir -p "$BUNDLE/Contents/MacOS"
 cp "$LIB" "$BUNDLE/Contents/MacOS/$STEM"
+install_name_tool -id "@loader_path/$STEM" "$BUNDLE/Contents/MacOS/$STEM"
 cat > "$BUNDLE/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -72,5 +81,5 @@ cat > "$BUNDLE/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
-codesign --force -s - "$BUNDLE" 2>/dev/null
+codesign --force -s - "$BUNDLE"
 echo "==> Deployed $STEM.bundle to $RESOLUME_DIR/"

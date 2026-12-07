@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
@@ -27,26 +28,63 @@ TIMEOUT = 3.0
 PROBE_TIMEOUT = 1.0
 
 
+def _validate_http_url(url: str) -> str | None:
+    """Allow only well-formed http:// or https:// URLs with a non-empty hostname."""
+    if not url or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        return None
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    return url
+
+
+class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if _validate_http_url(newurl) is None:
+            raise urllib.error.URLError(f"Refusing non-HTTP(S) redirect: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_HttpOnlyRedirectHandler())
+
+
 def _get(base: str, path: str, timeout: float = TIMEOUT):
+    if _validate_http_url(base) is None:
+        return None
     url = f"{base.rstrip('/')}/{path.lstrip('/')}"
+    if _validate_http_url(url) is None:
+        return None
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:
+        with _OPENER.open(url, timeout=timeout) as r:
             return json.loads(r.read().decode("utf-8", "replace"))
     except (urllib.error.URLError, OSError, ValueError, json.JSONDecodeError):
         return None
 
 
+def _is_wsl() -> bool:
+    """True only when running inside a WSL Linux instance, never on native Linux."""
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        proc_version = pathlib.Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return "microsoft" in proc_version.lower()
+
+
 def _gateway() -> str | None:
     """The Windows host address as seen from WSL — 'localhost' is the Linux VM."""
+    if not _is_wsl():
+        return None
     try:
-        with open("/proc/net/route") as f:
+        with open("/proc/net/route", encoding="utf-8") as f:
             for line in f.readlines()[1:]:
                 fields = line.split()
                 if len(fields) > 2 and fields[1] == "00000000":
                     hexip = fields[2]
                     octets = [str(int(hexip[i:i + 2], 16)) for i in (6, 4, 2, 0)]
                     return ".".join(octets)
-    except OSError:
+    except (OSError, ValueError):
         pass
     return None
 
@@ -76,13 +114,15 @@ def discover_base(explicit: str = "") -> str | None:
     request before the full sweep runs again.
     """
     if explicit:
+        if _validate_http_url(explicit) is None:
+            return None
         return explicit if _get(explicit, "product", timeout=PROBE_TIMEOUT) else None
 
     try:
-        cached = CACHE.read_text().strip()
+        cached = CACHE.read_text(encoding="utf-8").strip()
     except OSError:
         cached = ""
-    if cached and _get(cached, "product", timeout=PROBE_TIMEOUT) is not None:
+    if cached and _validate_http_url(cached) and _get(cached, "product", timeout=PROBE_TIMEOUT) is not None:
         return cached
 
     for base in candidate_bases():

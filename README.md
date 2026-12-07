@@ -67,11 +67,11 @@ Rust and ISF plugins all build as FFGL plugins: Windows DLLs, or macOS bundles. 
 Download the archive for your platform from [Releases](https://github.com/wday/video-feedback-tools/releases), unzip it, and copy its contents into Resolume's `Extra Effects` folder: `Documents/Resolume Avenue/Extra Effects` (or `Resolume Arena`). Then restart Resolume. Generators appear under Sources, and effects appear under Effects.
 
 - Copy the whole folder. The paired plugins (Delay Write/Tap, Varispeed Write/Read) load a shared core library (`*_core.dll` / `lib*_core.dylib`) that must sit beside them.
-- **macOS:** builds are for Apple Silicon and are ad-hoc signed, not notarized. Clear the download quarantine flag, or macOS will refuse to load them:
+- **macOS:** builds are for Apple Silicon and are ad-hoc signed, not notarized. Clear the download quarantine flag on the extracted folder **before** copying into `Extra Effects` (so you only clear quarantine on this suite's files, not unrelated plugins):
   ```
-  xattr -dr com.apple.quarantine ~/Documents/Resolume\ Avenue/Extra\ Effects
+  xattr -dr com.apple.quarantine ./Extra\ Effects
   ```
-- **ISF shaders only:** the `.fs` files in `shaders/` also run as-is in any ISF host, with nothing to install.
+- **ISF shaders only:** the `.fs` files in `shaders/` also run as-is in any ISF host, with nothing to install. For maximum caution, prefer the standalone `.fs` shaders (which execute purely as GLSL with no native binary code); see [SECURITY.md](SECURITY.md) for verification instructions.
 
 ## Build
 
@@ -87,8 +87,9 @@ delay/varispeed cores go there loose as `lib*_core.dylib`, beside the bundles. R
 ```
 make list                           # show registered plugins
 make build                          # build all plugins
-make build PLUGIN=mirror_transform  # build one
-make deploy                         # copy DLLs to Resolume
+make build PLUGIN=transform_3d      # build one
+make deploy                         # copy plugins to Resolume
+make audit                          # run security & reliability checks
 ```
 
 ## Structure

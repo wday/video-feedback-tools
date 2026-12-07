@@ -28,7 +28,11 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .relink import apply as _apply, rewrite as _rewrite
+from .relink import (
+    atomic_write_verified_xml,
+    rewrite as _rewrite,
+    xml_attr_escape,
+)
 
 
 @dataclass
@@ -83,12 +87,14 @@ def rename_plugins(text: str) -> tuple[str, dict]:
     def fix(m: re.Match) -> str:
         tag = m.group(0)
         for (old_name, old_id), (new_name, new_id) in PLUGIN_RENAMES.items():
-            n_old, i_old = f' name="{old_name}"', f' uniqueTypeId="{old_id}"'
+            n_old = f' name="{xml_attr_escape(old_name)}"'
+            i_old = f' uniqueTypeId="{xml_attr_escape(old_id)}"'
             if n_old in tag and i_old in tag:
                 if ' type="FFGLEffect"' in tag:
                     counts[old_name] = counts.get(old_name, 0) + 1
-                return (tag.replace(n_old, f' name="{new_name}"', 1)
-                           .replace(i_old, f' uniqueTypeId="{new_id}"', 1))
+                n_new = f' name="{xml_attr_escape(new_name)}"'
+                i_new = f' uniqueTypeId="{xml_attr_escape(new_id)}"'
+                return tag.replace(n_old, n_new, 1).replace(i_old, i_new, 1)
         return tag
 
     return _RENDERPASS.sub(fix, text), counts
@@ -117,7 +123,7 @@ def load_manifest(path: str | Path) -> list[Entry]:
     entries: list[Entry] = []
     with open(path, encoding="utf-8") as fh:
         for n, line in enumerate(fh):
-            row = line.rstrip("\n").split("\t")
+            row = line.rstrip("\r\n").split("\t")
             if len(row) < 2:
                 continue
             if n == 0 and row[0].strip().lower() == "source":
@@ -207,5 +213,5 @@ def apply(p: MigratePlan) -> int:
     text, count = _rewrite(raw.decode("utf-8"), p.mapping,
                            p.source_avc.stem, p.source_avc.stem)
     text, _ = rename_plugins(text)
-    p.target_avc.write_bytes(text.encode("utf-8"))
+    atomic_write_verified_xml(p.target_avc, text.encode("utf-8"), allow_overwrite=True)
     return count

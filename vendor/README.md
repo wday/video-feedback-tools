@@ -4,8 +4,8 @@ Third-party dependencies managed as git submodules.
 
 | Directory | Upstream | Pin | Purpose |
 |-----------|----------|-----|---------|
-| `ffgl-rs/` | [wday/ffgl-rs](https://github.com/wday/ffgl-rs) | branch `fix/windows-x64-bindgen-layout-tests` | FFGL Rust bindings + ISF build pipeline |
-| `spout2/` | [leadedge/Spout2](https://github.com/leadedge/Spout2) | tag `2.007.017` | Spout2 SDK for GPU texture sharing (Windows) |
+| `ffgl-rs/` | [wday/ffgl-rs](https://github.com/wday/ffgl-rs) | branch `fix/restore-host-gl-state` | FFGL Rust bindings + ISF build pipeline |
+| `ffgl/` | [resolume/ffgl](https://github.com/resolume/ffgl) | FFGL 2.x SDK | Resolume FFGL C++ headers used by `ffgl-core` |
 
 ## Updating submodules
 

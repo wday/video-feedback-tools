@@ -93,6 +93,10 @@ function createGLDemo(canvas, fragSrc, uniformDefs) {
         var dpr = window.devicePixelRatio || 1;
         var w = Math.round(canvas.clientWidth * dpr);
         var h = Math.round(canvas.clientHeight * dpr);
+        if (w <= 0 || h <= 0) {
+            animId = requestAnimationFrame(frame);
+            return;
+        }
         if (canvas.width !== w || canvas.height !== h) {
             canvas.width = w;
             canvas.height = h;
@@ -227,6 +231,7 @@ function initHashDemo(container) {
     function draw() {
         var dpr = window.devicePixelRatio || 1;
         var w = canvas.clientWidth, h = canvas.clientHeight;
+        if (w <= 0 || h <= 0) return;
         canvas.width = w * dpr;
         canvas.height = h * dpr;
         ctx.scale(dpr, dpr);
@@ -280,7 +285,7 @@ function initVoronoiF1F2(container) {
         '',
         'void main() {',
         '    vec2 uv = v_uv;',
-        '    float aspect = u_resolution.x / u_resolution.y;',
+        '    float aspect = u_resolution.x / max(u_resolution.y, 1.0);',
         '    uv.x *= aspect;',
         '    float scale = 6.0;',
         '    vec2 p = uv * scale;',
@@ -341,7 +346,7 @@ function initSeedAnimation(container) {
         '',
         'void main() {',
         '    vec2 uv = v_uv;',
-        '    float aspect = u_resolution.x / u_resolution.y;',
+        '    float aspect = u_resolution.x / max(u_resolution.y, 1.0);',
         '    uv.x *= aspect;',
         '    float scale = 5.0;',
         '    float animTime = u_time * 0.5;',
@@ -429,12 +434,14 @@ function initSmoothstepDemo(container) {
     function draw(hoverX) {
         var dpr = window.devicePixelRatio || 1;
         var w = canvas.clientWidth, h = canvas.clientHeight;
+        if (w <= 0 || h <= 0) return;
         canvas.width = w * dpr;
         canvas.height = h * dpr;
         ctx.scale(dpr, dpr);
 
         var pad = 40;
         var pw = w - 2 * pad, ph = h - 2 * pad;
+        if (pw <= 0 || ph <= 0) return;
 
         ctx.fillStyle = '#0d1117';
         ctx.fillRect(0, 0, w, h);
@@ -561,7 +568,7 @@ function initWarpDemo(container) {
         '',
         'void main() {',
         '    vec2 uv = v_uv;',
-        '    float aspect = u_resolution.x / u_resolution.y;',
+        '    float aspect = u_resolution.x / max(u_resolution.y, 1.0);',
         '    uv.x *= aspect;',
         '    if (u_warp > 0.001) {',
         '        vec2 wo = valueNoise2(uv * 3.0 + u_time * 0.08);',
@@ -597,7 +604,7 @@ function initEdgeGlowDemo(container) {
         '',
         'void main() {',
         '    vec2 uv = v_uv;',
-        '    float aspect = u_resolution.x / u_resolution.y;',
+        '    float aspect = u_resolution.x / max(u_resolution.y, 1.0);',
         '    uv.x *= aspect;',
         '    float animTime = u_time * 0.3;',
         '    vec4 vor = voronoi(uv, 6.0, animTime);',

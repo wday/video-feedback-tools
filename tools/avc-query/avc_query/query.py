@@ -467,6 +467,26 @@ def _media_dict(m: Media) -> dict:
 # -- file resolution ----------------------------------------------------------
 
 
+def _validate_composition_name(name: str, compositions_dir: str) -> Path:
+    """Reject path separators, NUL bytes, traversal segments, and root escapes."""
+    if (
+        not name
+        or "\x00" in name
+        or "/" in name
+        or "\\" in name
+        or name in (".", "..")
+        or Path(f"{name}.avc").name != f"{name}.avc"
+    ):
+        raise ValueError(f"Unsafe composition name from Resolume API: {name!r}")
+    comp_root = Path(compositions_dir).resolve()
+    candidate = (comp_root / f"{name}.avc").resolve()
+    if not candidate.is_relative_to(comp_root):
+        raise ValueError(
+            f"Composition path {candidate} escapes compositions directory {comp_root}"
+        )
+    return candidate
+
+
 def resolve_scope(query: Query, compositions_dir: str) -> tuple[list[Path], str]:
     """Pick the .avc files to read, preferring the composition Resolume has loaded.
 
@@ -481,7 +501,7 @@ def resolve_scope(query: Query, compositions_dir: str) -> tuple[list[Path], str]
 
     name = resolume.composition_name(query.api_base)
     if name:
-        candidate = Path(compositions_dir) / f"{name}.avc"
+        candidate = _validate_composition_name(name, compositions_dir)
         if candidate.is_file():
             return [candidate], f"live: Resolume has '{name}' loaded"
         matched = resolve_files(compositions_dir, name)
