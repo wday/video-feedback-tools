@@ -40,32 +40,18 @@
     ]
 }*/
 
-// Richter's films are orthogonal, monochrome, and about the frame itself: squares
-// that advance toward the viewer and recede, bars that wipe across, and overlaps where
-// black on white turns into white on black. Each box below is one loop iteration,
-// drawn back to front. In Invert mode coverage is counted and its parity decides the
-// colour, so any overlap flips figure and ground the way the films do.
-//
-// The macro families act on the coordinates before any box is drawn, in this order:
-// Fuzz tears the screen (discontinuous, stepped in time), Warp bends it smoothly,
-// Move turns, drifts and mirrors the whole frame. Grow acts on the boxes themselves:
-// more of them, and inset copies nested inside each. Every family input rests at 0,
-// so a patch with all macros down draws exactly what it drew before the retrofit.
-//
-// Every motion reads a phase, and each family input scales what its phase does.
-// Clock Internal makes the phases from Tempo. Clock External takes them from the
-// Clock inputs, so a VDMX LFO (Link-synced or not), audio or CV can drive each one.
-// Each phase loops over 0-1: a sawtooth LFO runs it forever, a sine rocks it. Speed
-// itself can't be linked safely: a stateless shader can only compute TIME * tempo,
-// so any change to Tempo moves everything at once.
-
 const int MAX_BOXES = 16;
 const int MAX_NEST  = 4;
 
 float hash(float n) { return fract(sin(n * 12.9898 + seed * 78.233) * 43758.5453); }
 float hash2(vec2 v) { return hash(dot(v, vec2(1.0, 57.0))); }
 
-// Signed distance to an axis-aligned box of hs-size b centred on the origin.
+// Guard atan(0.0, 0.0) GLSL undefined behavior at frame centre.
+float safeAtan(float y, float x)
+{
+    return (dot(vec2(x, y), vec2(x, y)) > 1e-12) ? atan(y, x) : 0.0;
+}
+
 float sdBox(vec2 p, vec2 b)
 {
     vec2 d = abs(p) - b;
@@ -80,56 +66,62 @@ vec2 rotate(vec2 p, float a)
 
 void main()
 {
-    float aspectRatio = RENDERSIZE.x / RENDERSIZE.y;
+    vec2 safeRes = max(RENDERSIZE, vec2(1.0));
+    float aspectRatio = safeRes.x / safeRes.y;
     vec2 p = (isf_FragNormCoord - 0.5) * vec2(aspectRatio, 1.0);
     bool  ext   = clock == 1;
-    float t     = ext ? clkRhythm : TIME * tempo + phase;   // each box's life cycle
-    float flow  = ext ? clkFlow   : t / 8.0;                // Warp's flow
-    float turn  = ext ? clkTurn   : t * 0.25;               // Spin's angle, in turns
-    float drift = ext ? clkDrift  : t / 4.0;                // Drift's place on its path
-    float roll  = ext ? clkRoll * 16.0 : TIME * 12.0;       // Fuzz re-rolls when this crosses a whole number
+    float t     = ext ? clkRhythm : TIME * max(tempo, 0.0) + phase;
+    float flow  = ext ? clkFlow   : t / 8.0;
+    float turn  = ext ? clkTurn   : t * 0.25;
+    float drift = ext ? clkDrift  : t / 4.0;
+    float roll  = ext ? clkRoll * 16.0 : TIME * 12.0;
 
-    // Fuzz. Internally it re-rolls in real time, so it flickers even when tempo is 0;
-    // externally a Roll sweep from 0 to 1 re-rolls it 16 times.
-    // Jitter shoves a few horizontal bands sideways; more bands join as it rises.
-    // Tear lifts blocks of the frame and drops them elsewhere.
+    float safeFuzzJitter = clamp(fuzzJitter, 0.0, 1.0);
+    float safeFuzzTear   = clamp(fuzzTear, 0.0, 1.0);
+    float safeWarpBend   = clamp(warpBend, 0.0, 1.0);
+    float safeWarpScale  = clamp(warpScale, 0.0, 1.0);
+    float safeMoveSpin   = clamp(moveSpin, 0.0, 1.0);
+    float safeMoveDrift  = clamp(moveDrift, 0.0, 1.0);
+    float safeMoveMirror = clamp(moveMirror, 0.0, 1.0);
+    float safeGrowCount  = clamp(growCount, 0.0, 1.0);
+    float safeGrowNest   = clamp(growNest, 0.0, 1.0);
+    float safePulse      = clamp(pulse, 0.0, 2.0);
+    float safeEnergy     = clamp(energy, 0.0, 2.0);
+    float safeSpread     = clamp(spread, 0.0, 2.0);
+    float safeBoxAspect  = clamp(boxAspect, 0.05, 20.0);
+    float safeThickness  = clamp(thickness, 0.001, 1.0);
+    float safeSoftness   = clamp(softness, 0.0, 0.5);
+
     float glitchStep = floor(roll);
-    if (fuzzJitter > 0.0)
+    if (safeFuzzJitter > 0.0)
     {
         float band = floor(isf_FragNormCoord.y * 48.0);
         float r = hash2(vec2(band, glitchStep));
-        if (r > 1.0 - fuzzJitter)
-            p.x += (hash2(vec2(band + 7.0, glitchStep)) - 0.5) * 0.3 * fuzzJitter;
+        if (r > 1.0 - safeFuzzJitter)
+            p.x += (hash2(vec2(band + 7.0, glitchStep)) - 0.5) * 0.3 * safeFuzzJitter;
     }
-    if (fuzzTear > 0.0)
+    if (safeFuzzTear > 0.0)
     {
         vec2 cell = floor(isf_FragNormCoord * vec2(8.0, 6.0));
         float tearStep = floor(roll * 0.5);
-        if (hash2(cell + tearStep * 13.0) > 1.0 - fuzzTear * 0.6)
-            p += (vec2(hash2(cell + tearStep), hash2(cell.yx + tearStep)) - 0.5) * 0.5 * fuzzTear;
+        if (hash2(cell + tearStep * 13.0) > 1.0 - safeFuzzTear * 0.6)
+            p += (vec2(hash2(cell + tearStep), hash2(cell.yx + tearStep)) - 0.5) * 0.5 * safeFuzzTear;
     }
 
-    // Warp: a smooth flowing bend. Scale runs from broad swells to tight ripples.
-    if (warpBend > 0.0)
+    if (safeWarpBend > 0.0)
     {
-        float freq = mix(1.5, 14.0, warpScale);
-        // Whole turns of Flow, so the bend loops seamlessly when Flow wraps.
-        p += warpBend * 0.12 * vec2(sin(p.y * freq + 2.0 * 6.2831853 * flow),
-                                    sin(p.x * freq * 0.8 - 6.2831853 * flow));
+        float freq = mix(1.5, 14.0, safeWarpScale);
+        p += safeWarpBend * 0.12 * vec2(sin(p.y * freq + 2.0 * 6.2831853 * flow),
+                                        sin(p.x * freq * 0.8 - 6.2831853 * flow));
     }
 
-    // Move. Angle turns the whole frame: 0.125 of a turn is Rhythmus 23's diagonal.
-    // Spin turns it by Turn: a quarter turn per beat internally. At Spin 1 a sawtooth on
-    // Turn spins seamlessly; below 1, rock it with a sine or triangle instead.
-    p = rotate(p, (angle + moveSpin * turn) * 6.2831853);
-    // Drift slides the frame round a figure-eight that closes once per Drift cycle.
-    p -= moveDrift * 0.3 * vec2(sin(6.2831853 * drift), sin(2.0 * 6.2831853 * drift + 1.0));
-    // Mirror folds the frame: 1 = left/right, 2 = four quadrants, 3 to 8 = kaleidoscope sectors.
-    float folds = floor(moveMirror * 8.0 + 0.5);
+    p = rotate(p, (angle + safeMoveSpin * turn) * 6.2831853);
+    p -= safeMoveDrift * 0.3 * vec2(sin(6.2831853 * drift), sin(2.0 * 6.2831853 * drift + 1.0));
+    float folds = floor(safeMoveMirror * 8.0 + 0.5);
     if (folds >= 3.0)
     {
         float sector = 6.2831853 / folds;
-        float a = mod(atan(p.y, p.x), sector);
+        float a = mod(safeAtan(p.y, p.x), sector);
         a = abs(a - sector * 0.5);
         p = length(p) * vec2(cos(a), sin(a));
     }
@@ -138,15 +130,14 @@ void main()
     else if (folds >= 1.0)
         p.x = abs(p.x);
 
-    // Grow: Count raises the box count toward the maximum; Nest adds inset copies.
-    float n    = floor(mix(count, float(MAX_BOXES), growCount) + 0.5);
-    float nests = growNest * float(MAX_NEST);
-    float kick = 1.0 + pulse * 0.6;
-    float aa   = max(softness, 1.5 / RENDERSIZE.y);
+    float n     = clamp(floor(mix(clamp(count, 1.0, 16.0), float(MAX_BOXES), safeGrowCount) + 0.5), 1.0, float(MAX_BOXES));
+    float nests = safeGrowNest * float(MAX_NEST);
+    float kick  = 1.0 + safePulse * 0.6;
+    float aa    = max(safeSoftness, 1.5 / safeRes.y);
 
-    float painted = 0.0;   // Paint: grey of the front-most box
-    float front   = 1e9;   // Paint: area of the box currently in front
-    float parity  = 0.0;   // Invert: number of boxes covering this pixel
+    float painted = 0.0;
+    float front   = 1e9;
+    float parity  = 0.0;
 
     for (int i = 0; i < MAX_BOXES; ++i)
     {
@@ -157,49 +148,41 @@ void main()
         float h1 = hash(fi + 1.0);
         float h2 = hash(fi + 17.0);
         float h3 = hash(fi + 43.0);
-        float life = fract(t + fi / n);          // each box's place in its cycle
+        float life = fract(t + fi / n);
 
-        vec2 centre = (vec2(h1, h2) - 0.5) * spread * vec2(aspectRatio, 1.0);
+        vec2 centre = (vec2(h1, h2) - 0.5) * safeSpread * vec2(aspectRatio, 1.0);
         vec2 hs;
 
         if (mode == 0)
         {
-            // Advance: nested squares grow from the centre toward the viewer, then
-            // recede. Energy deepens the travel; Pulse throws them all forward.
-            float s = mix(0.02, 0.35 + 0.6 * energy, life) * kick;
-            hs = vec2(s * boxAspect, s);
+            float s = mix(0.02, 0.35 + 0.6 * safeEnergy, life) * kick;
+            hs = vec2(s * safeBoxAspect, s);
         }
         else if (mode == 1)
         {
-            // Slide: full-length bars wipe in from alternating edges.
             bool vertical = mod(fi, 2.0) < 1.0;
-            float travel = (life * 2.0 - 1.0) * (0.6 + 0.6 * energy);
+            float travel = (life * 2.0 - 1.0) * (0.6 + 0.6 * safeEnergy);
             float w = (0.03 + 0.12 * h3) * kick;
             if (vertical) { centre = vec2(travel * aspectRatio, centre.y); hs = vec2(w, 1.0); }
             else          { centre = vec2(centre.x, travel);               hs = vec2(aspectRatio, w); }
         }
         else if (mode == 2)
         {
-            // Scatter: rectangles fixed in place that breathe out of phase.
-            centre = (vec2(h1, h2) - 0.5) * (0.4 + 0.6 * spread) * vec2(aspectRatio, 1.0);
-            float s = (0.05 + 0.2 * h3) * (0.6 + 0.8 * energy * (0.5 + 0.5 * sin(6.2831853 * life))) * kick;
-            hs = vec2(s * boxAspect, s);
+            centre = (vec2(h1, h2) - 0.5) * (0.4 + 0.6 * safeSpread) * vec2(aspectRatio, 1.0);
+            float s = (0.05 + 0.2 * h3) * (0.6 + 0.8 * safeEnergy * (0.5 + 0.5 * sin(6.2831853 * life))) * kick;
+            hs = vec2(s * safeBoxAspect, s);
         }
         else
         {
-            // Lines: thin rules sweeping the frame, horizontal and vertical.
             bool vertical = h3 > 0.5;
             float pos = (fract(life + h1) * 2.0 - 1.0) * 0.5;
-            float w = thickness * kick * (0.5 + energy);
+            float w = safeThickness * kick * (0.5 + safeEnergy);
             if (vertical) { centre = vec2(pos * aspectRatio, 0.0); hs = vec2(w, 1.0); }
             else          { centre = vec2(0.0, pos);               hs = vec2(aspectRatio, w); }
         }
 
         float cover = 1.0 - smoothstep(-aa, aa, sdBox(p - centre, hs));
 
-        // Nest: inset copies, a fixed step apart so adding one never moves the others.
-        // Each fades in as Nest passes its threshold. Counting them flips the box's
-        // interior in bands, so a nested box reads as concentric frames.
         float rings = 0.0;
         float inset = 0.18 * min(hs.x, hs.y);
         for (int k = 1; k <= MAX_NEST; ++k)
@@ -211,15 +194,12 @@ void main()
                 break;
             rings += weight * (1.0 - smoothstep(-aa, aa, sdBox(p - centre, inner)));
         }
-        float bandLit = 1.0 - abs(mod(rings + 1.0, 2.0) - 1.0);   // 1 on the outer band, 0 on the next
+        float bandLit = 1.0 - abs(mod(rings + 1.0, 2.0) - 1.0);
 
-        // Grey steps, lightest in front: quantised so the palette stays Richter's.
-        float steps = max(floor(tones + 0.5), 1.0);
+        float steps = clamp(floor(tones + 0.5), 1.0, 16.0);
         float grey = steps <= 1.0 ? 1.0 : floor(h2 * steps) / (steps - 1.0);
         grey = mix(0.25, 1.0, grey);
 
-        // Paint: smaller boxes sit in front of larger ones, as Richter's advancing
-        // squares do, whatever order the loop meets them in.
         float area = hs.x * hs.y;
         if (area < front)
         {
@@ -234,5 +214,5 @@ void main()
     if (invertGround)
         v = 1.0 - v;
 
-    gl_FragColor = vec4(vec3(v), 1.0);
+    gl_FragColor = vec4(vec3(clamp(v, 0.0, 1.0)), 1.0);
 }

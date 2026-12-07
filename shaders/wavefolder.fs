@@ -14,28 +14,20 @@
   ]
 }*/
 
-// -----------------------------------------------------------------------
-// Wavefolder — bounded nonlinearity for blowout control.
-//
-// A real out-of-the-box feedback loop (camera -> projector -> camera) can't
-// be held under unity gain in ambient light: it clips to white. A wavefolder
-// is the analog answer — fold the excess back instead of saturating. Cascade
-// several folds and a smooth over-bright ramp becomes self-similar contour
-// bands. Per-channel, so neutral blowout shatters into color.
-//
-// Fold curves (all map [0, inf) -> [0,1], applied component-wise):
-//   Triangle  1 - |mod(x,2) - 1|      hard reflect, identity on [0,1]
-//   Sine      0.5 - 0.5*cos(PI*x)     smooth Buchla fold
-//   Wrap      fract(x)                hard modulo, glitchy
-// -----------------------------------------------------------------------
-
 #define PI 3.14159265358979
+
+vec3 sanitizeColor(vec3 v) {
+    return vec3(
+        (v.r >= -16.0 && v.r <= 16.0) ? v.r : 0.0,
+        (v.g >= -16.0 && v.g <= 16.0) ? v.g : 0.0,
+        (v.b >= -16.0 && v.b <= 16.0) ? v.b : 0.0
+    );
+}
 
 vec3 foldTri(vec3 x)  { return 1.0 - abs(mod(x, 2.0) - 1.0); }
 vec3 foldSin(vec3 x)  { return 0.5 - 0.5 * cos(PI * x); }
 vec3 foldWrap(vec3 x) { return fract(x); }
 
-// Morph Triangle(0) -> Sine(0.5) -> Wrap(1) on a single knob.
 vec3 foldShape(vec3 x, float s) {
     vec3 t  = foldTri(x);
     vec3 si = foldSin(x);
@@ -46,20 +38,23 @@ vec3 foldShape(vec3 x, float s) {
 
 void main() {
     vec4 src = IMG_THIS_PIXEL(inputImage);
-    vec3 dry = src.rgb;
+    vec3 dry = sanitizeColor(src.rgb);
 
-    // Multi-stage fold. Fixed max 8 (GLSL needs a constant bound); break past
-    // the requested stage count. The stage straddling the fractional part of
-    // `stages` is partially applied for smooth knob automation.
-    vec3 c = dry;
+    float safeDrive = clamp(drive, 0.0, 16.0);
+    float safeBias  = clamp(bias, -2.0, 2.0);
+    float safeShape = clamp(shape, 0.0, 1.0);
+    float safeWet   = clamp(wet, 0.0, 1.0);
     float st = clamp(stages, 0.0, 8.0);
+
+    vec3 c = dry;
     for (int i = 0; i < 8; i++) {
         if (float(i) >= st) break;
-        float w = clamp(st - float(i), 0.0, 1.0);      // 1.0 for full stages, frac for the last
-        vec3 folded = foldShape(c * drive + bias, shape);
+        float w = clamp(st - float(i), 0.0, 1.0);
+        vec3 folded = foldShape(c * safeDrive + safeBias, safeShape);
         c = mix(c, folded, w);
     }
 
-    vec3 outc = mix(dry, c, wet);
-    gl_FragColor = vec4(clamp(outc, 0.0, 1.0), src.a);
+    vec3 outc = mix(clamp(dry, 0.0, 1.0), c, safeWet);
+    float safeA = (src.a >= 0.0 && src.a <= 1.0) ? src.a : clamp(src.a, 0.0, 1.0);
+    gl_FragColor = vec4(clamp(outc, 0.0, 1.0), safeA);
 }

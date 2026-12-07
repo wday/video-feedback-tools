@@ -42,43 +42,38 @@
     ]
 }*/
 
-// Motion Studies tests each box and throws the distance away (inside or not), so
-// overlaps can only be counted. Here every box stays a signed distance: negative
-// inside, positive outside, and the boxes are combined into one field first. Union,
-// XOR and Subtract are min/max arithmetic on that field, Melt rounds the joins
-// (smooth min), and the finished field is drawn as a fill, an outline (abs(d) - w)
-// or contour rings (fract(d * freq)). Warp, Move and Fuzz act on the coordinates
-// before the field is built, the same order as Motion Studies.
-//
-// The rhythm is Richter's measured one: each box holds a place on a coarse 4x3 grid,
-// then jumps to a new place and size on the beat. Snap sets how much of the beat the
-// jump takes, from a glide (0) to a cut (1). Odd boxes move on the off-beat.
-//
-// Every motion reads a phase, and each family input scales what its phase does.
-// Clock Internal makes the phases from Tempo. Clock External takes them from the
-// Clock inputs, so a VDMX LFO (Link-synced or not), audio or CV can drive each one.
-// Externally, one Rhythm cycle is Steps beats and the step pattern repeats each
-// cycle; change Seed for a new one. Speed itself can't be linked safely: a stateless
-// shader can only compute TIME * tempo, so any change to Tempo moves everything at once.
+#ifdef GL_ES
+#extension GL_OES_standard_derivatives : enable
+precision highp float;
+#endif
 
 const int MAX_SHAPES = 8;
 
-// The step pattern hashes with an explicit seed, so a glide can draw two patterns at once.
 float hashS(float n, float s) { return fract(sin(n * 12.9898 + s * 78.233) * 43758.5453); }
 float hash(float n) { return hashS(n, seed); }
 float hash2(vec2 v) { return hash(dot(v, vec2(1.0, 57.0))); }
 
-// Which step of the pattern beat index s is. Internally the pattern never repeats;
-// externally it wraps every Steps beats, so the Rhythm cycle loops seamlessly.
+// Guard atan(0.0, 0.0) GLSL undefined behavior at the origin.
+float safeAtan(float y, float x)
+{
+    return (dot(vec2(x, y), vec2(x, y)) > 1e-12) ? atan(y, x) : 0.0;
+}
+
+float sanitizeUnit(float x)
+{
+    if (x >= 0.0 && x <= 1.0) return x;
+    if (x > 1.0) return 1.0;
+    return 0.0;
+}
+
 float stepOf(float s)
 {
     if (clock != 1)
         return s;
-    float n = floor(clkSteps + 0.5);
+    float n = max(floor(clamp(clkSteps, 1.0, 16.0) + 0.5), 1.0);
     return mod(s, n);
 }
 
-// Smooth value noise, for Warp.
 float noise(vec2 x)
 {
     vec2 i = floor(x), f = fract(x);
@@ -99,7 +94,6 @@ vec2 rotate(vec2 p, float a)
     return vec2(c * p.x - s * p.y, s * p.x + c * p.y);
 }
 
-// Polynomial smooth min and max (Inigo Quilez). k is the fillet radius; 0 is the hard op.
 float smin(float a, float b, float k)
 {
     if (k < 1e-4)
@@ -109,7 +103,6 @@ float smin(float a, float b, float k)
 }
 float smax(float a, float b, float k) { return -smin(-a, -b, k); }
 
-// Box i's place and half-size at step s of its rhythm, in the pattern of seed sd.
 void stepPose(float fi, float s, float sd, float aspectRatio, out vec2 c, out vec2 hs)
 {
     float h1 = hashS(fi * 7.1 + s * 3.7 + 1.0, sd);
@@ -121,12 +114,13 @@ void stepPose(float fi, float s, float sd, float aspectRatio, out vec2 c, out ve
     hs = vec2(sz * mix(0.5, 2.0, hashS(fi + 11.0, sd)), sz);
 }
 
-// The combined field of seed sd's pattern at beat t: n boxes joined by Op, filleted by k.
 float field(vec2 p, float t, float n, float k, float sd, float aspectRatio)
 {
-    float d  = 1e9;   // Union and XOR build this directly
-    float dA = 1e9;   // Subtract: the even boxes, which add
-    float dC = 1e9;   // Subtract: the odd boxes, which cut
+    float d  = 1e9;
+    float dA = 1e9;
+    float dC = 1e9;
+    float safeSnap = clamp(snap, 0.0, 1.0);
+    float safeRound = clamp(roundR, 0.0, 0.2);
 
     for (int i = 0; i < MAX_SHAPES; ++i)
     {
@@ -135,11 +129,11 @@ float field(vec2 p, float t, float n, float k, float sd, float aspectRatio)
             break;
 
         float lt = t + mod(fi, 2.0) * 0.5;
-        float e = smoothstep(0.0, max(1.0 - snap, 1e-3), fract(lt));
+        float e = smoothstep(0.0, max(1.0 - safeSnap, 1e-3), fract(lt));
         vec2 c0, h0, c1, h1;
         stepPose(fi, stepOf(floor(lt) - 1.0), sd, aspectRatio, c0, h0);
         stepPose(fi, stepOf(floor(lt)), sd, aspectRatio, c1, h1);
-        float b = sdBox(p - mix(c0, c1, e), mix(h0, h1, e)) - roundR;
+        float b = sdBox(p - mix(c0, c1, e), mix(h0, h1, e)) - safeRound;
 
         if (op == 0)
             d = smin(d, b, k);
@@ -155,40 +149,33 @@ float field(vec2 p, float t, float n, float k, float sd, float aspectRatio)
     return d;
 }
 
-// Box 0's place at beat t in seed sd's pattern, which the kaleidoscope aims at.
 vec2 aimAt(float t, float sd, float aspectRatio)
 {
     vec2 aim0, aimH0, aim1, aimH1;
-    float e0 = smoothstep(0.0, max(1.0 - snap, 1e-3), fract(t));
+    float safeSnap = clamp(snap, 0.0, 1.0);
+    float e0 = smoothstep(0.0, max(1.0 - safeSnap, 1e-3), fract(t));
     stepPose(0.0, stepOf(floor(t) - 1.0), sd, aspectRatio, aim0, aimH0);
     stepPose(0.0, stepOf(floor(t)), sd, aspectRatio, aim1, aimH1);
     return mix(aim0, aim1, e0);
 }
 
-// Glide. Pass 0 renders one float pixel that carries (from, to, progress, lastRhythm)
-// from frame to frame, since a stateless shader can't see that Seed changed. When it
-// does, the image morphs from the old pattern's field to the new one's over Glide
-// beats. It blends distances rather than pixels, so boxes melt into their new shapes
-// instead of cross-fading. Beats are Tempo x TIMEDELTA internally. Externally they are
-// how far Clock · Rhythm moved since the last frame (either way, across the wrap) x
-// Steps, so the glide keeps time with whatever drives the clock.
 vec4 updateGlide()
 {
     if (FRAMEINDEX == 0)
         return vec4(seed, seed, 1.0, clkRhythm);
     vec4 st = IMG_NORM_PIXEL(glideState, vec2(0.5));
-    float from = st.x, to = st.y, g = st.z;
+    float from = (st.x >= -1e5 && st.x <= 1e5) ? st.x : seed;
+    float to   = (st.y >= -1e5 && st.y <= 1e5) ? st.y : seed;
+    float g    = sanitizeUnit(st.z);
+    float lastRhythm = (st.w >= -1e5 && st.w <= 1e5) ? st.w : clkRhythm;
 
-    float dBeats = TIMEDELTA * tempo;
+    float dBeats = max(TIMEDELTA, 0.0) * max(tempo, 0.0);
     if (clock == 1)
     {
-        float dr = clkRhythm - st.w;
-        dBeats = abs(dr - floor(dr + 0.5)) * floor(clkSteps + 0.5);
+        float dr = clkRhythm - lastRhythm;
+        dBeats = abs(dr - floor(dr + 0.5)) * max(floor(clamp(clkSteps, 1.0, 16.0) + 0.5), 1.0);
     }
 
-    // A new Seed mid-glide starts from whichever pattern dominates the blend now, at
-    // the same weight, so the image jumps by at most half a morph. A dragged Seed
-    // slider retargets every frame and keeps gliding towards where it lands.
     if (abs(seed - to) > 1e-4)
     {
         if (g >= 0.5)
@@ -198,8 +185,9 @@ vec4 updateGlide()
         }
         to = seed;
     }
-    g = (glide > 1e-3) ? min(g + dBeats / glide, 1.0) : 1.0;
-    return vec4(from, to, g, clkRhythm);
+    float safeGlide = clamp(glide, 0.0, 8.0);
+    g = (safeGlide > 1e-3) ? min(g + dBeats / safeGlide, 1.0) : 1.0;
+    return vec4(from, to, sanitizeUnit(g), clkRhythm);
 }
 
 void main()
@@ -209,65 +197,68 @@ void main()
         gl_FragColor = updateGlide();
         return;
     }
-    // Between glides this is Seed itself, which also keeps the image right on a host
-    // that can't give the state pass float precision.
-    vec4 gs = IMG_NORM_PIXEL(glideState, vec2(0.5));
-    bool gliding = gs.z < 1.0;
-    float seedTo = gliding ? gs.y : seed;
-    float blend  = smoothstep(0.0, 1.0, gs.z);
 
-    float aspectRatio = RENDERSIZE.x / RENDERSIZE.y;
+    vec4 gs = IMG_NORM_PIXEL(glideState, vec2(0.5));
+    float gz = sanitizeUnit(gs.z);
+    bool gliding = gz < 1.0;
+    float seedFrom = (gs.x >= -1e5 && gs.x <= 1e5) ? gs.x : seed;
+    float seedTo = gliding ? ((gs.y >= -1e5 && gs.y <= 1e5) ? gs.y : seed) : seed;
+    float blend  = smoothstep(0.0, 1.0, gz);
+
+    vec2 safeRes = max(RENDERSIZE, vec2(1.0));
+    float aspectRatio = safeRes.x / safeRes.y;
     vec2 p = (isf_FragNormCoord - 0.5) * vec2(aspectRatio, 1.0);
     bool  ext   = clock == 1;
-    float t     = ext ? clkRhythm * floor(clkSteps + 0.5) : TIME * tempo + phase;   // in beats
-    float flow  = ext ? clkFlow : t / 8.0;                  // Warp's flow
-    float turn  = ext ? clkTurn : t * 0.25;                 // Spin's angle, in turns
-    float zoom  = ext ? clkZoom : t / 4.0;                  // Zoom's push in and out
-    float roll  = ext ? clkRoll * 16.0 : TIME * 12.0;       // Fuzz re-rolls when this crosses a whole number
+    float safeSteps = max(floor(clamp(clkSteps, 1.0, 16.0) + 0.5), 1.0);
+    float t     = ext ? clkRhythm * safeSteps : TIME * max(tempo, 0.0) + phase;
+    float flow  = ext ? clkFlow : t / 8.0;
+    float turn  = ext ? clkTurn : t * 0.25;
+    float zoom  = ext ? clkZoom : t / 4.0;
+    float roll  = ext ? clkRoll * 16.0 : TIME * 12.0;
 
-    // Fuzz. Internally it re-rolls in real time, so it flickers even when tempo is 0;
-    // externally a Roll sweep from 0 to 1 re-rolls it 16 times.
-    // Block snaps the frame to a coarse mosaic that re-rolls a few times a second.
-    // Jitter shoves a few horizontal bands sideways; more join as it rises.
+    float safeFuzzBlock = clamp(fuzzBlock, 0.0, 1.0);
+    float safeFuzzJitter = clamp(fuzzJitter, 0.0, 1.0);
+    float safeWarpNoise = clamp(warpNoise, 0.0, 1.0);
+    float safeWarpScale = clamp(warpScale, 0.0, 1.0);
+    float safeWarpMelt = clamp(warpMelt, 0.0, 1.0);
+    float safeMoveSpin = clamp(moveSpin, 0.0, 1.0);
+    float safeMoveMirror = clamp(moveMirror, 0.0, 1.0);
+    float safeMoveZoom = clamp(moveZoom, 0.0, 1.0);
+    float safeGrowRings = clamp(growRings, 0.0, 1.0);
+    float safeGrowCount = clamp(growCount, 0.0, 1.0);
+    float safeLineWidth = clamp(lineWidth, 0.002, 0.25);
+
     float glitchStep = floor(roll);
-    if (fuzzBlock > 0.0)
+    if (safeFuzzBlock > 0.0)
     {
-        float q = mix(0.005, 0.08, fuzzBlock) * (0.6 + 0.8 * hash(floor(roll / 3.0)));
+        float q = max(mix(0.005, 0.08, safeFuzzBlock) * (0.6 + 0.8 * hash(floor(roll / 3.0))), 1e-4);
         p = (floor(p / q) + 0.5) * q;
     }
-    if (fuzzJitter > 0.0)
+    if (safeFuzzJitter > 0.0)
     {
         float band = floor(isf_FragNormCoord.y * 48.0);
-        if (hash2(vec2(band, glitchStep)) > 1.0 - fuzzJitter)
-            p.x += (hash2(vec2(band + 7.0, glitchStep)) - 0.5) * 0.3 * fuzzJitter;
+        if (hash2(vec2(band, glitchStep)) > 1.0 - safeFuzzJitter)
+            p.x += (hash2(vec2(band + 7.0, glitchStep)) - 0.5) * 0.3 * safeFuzzJitter;
     }
 
-    // Warp: Noise pushes space around with slow flowing noise. (Melt acts later, on the joins.)
-    if (warpNoise > 0.0)
+    if (safeWarpNoise > 0.0)
     {
-        float freq = mix(1.0, 8.0, warpScale);
-        // The sample point circles through the noise once per Flow cycle, so it loops.
+        float freq = mix(1.0, 8.0, safeWarpScale);
         vec2 q = p * freq + 2.0 * vec2(cos(6.2831853 * flow), sin(6.2831853 * flow));
-        p += warpNoise * 0.15 * (vec2(noise(q), noise(q + 19.7)) - 0.5) * 2.0;
+        p += safeWarpNoise * 0.15 * (vec2(noise(q), noise(q + 19.7)) - 0.5) * 2.0;
     }
 
-    // Move: Spin turns the frame by Turn (a quarter turn per beat internally; at Spin 1
-    // a sawtooth on Turn spins seamlessly, below 1 rock it with a sine). Zoom pushes in
-    // and back out once per Zoom cycle. Mirror folds: 1 = left/right, 2 = quadrants,
-    // 3 to 8 = kaleidoscope sectors.
-    p = rotate(p, moveSpin * turn * 6.2831853);
-    p /= 1.0 + moveZoom * 0.8 * (0.5 - 0.5 * cos(6.2831853 * zoom));
-    float folds = floor(moveMirror * 8.0 + 0.5);
+    p = rotate(p, safeMoveSpin * turn * 6.2831853);
+    p /= max(1.0 + safeMoveZoom * 0.8 * (0.5 - 0.5 * cos(6.2831853 * zoom)), 0.1);
+    float folds = floor(safeMoveMirror * 8.0 + 0.5);
     if (folds >= 3.0)
     {
-        // A kaleidoscope only shows one wedge of the frame, which can be empty. Aim
-        // the wedge at box 0's current place so there is always something in it.
         vec2 aim = aimAt(t, seedTo, aspectRatio);
         if (gliding)
-            aim = mix(aimAt(t, gs.x, aspectRatio), aim, blend);
+            aim = mix(aimAt(t, seedFrom, aspectRatio), aim, blend);
         float sector = 6.2831853 / folds;
-        float a = mod(atan(p.y, p.x), sector);
-        a = abs(a - sector * 0.5) - sector * 0.25 + atan(aim.y, aim.x);
+        float a = mod(safeAtan(p.y, p.x), sector);
+        a = abs(a - sector * 0.5) - sector * 0.25 + safeAtan(aim.y, aim.x);
         p = length(p) * vec2(cos(a), sin(a));
     }
     else if (folds >= 2.0)
@@ -275,45 +266,34 @@ void main()
     else if (folds >= 1.0)
         p.x = abs(p.x);
 
-    float n = floor(mix(count, float(MAX_SHAPES), growCount) + 0.5);
-    // Melt fillets Union and Subtract. XOR stays hard: smoothing it smears grey.
-    float k = (op == 1) ? 0.0 : warpMelt * 0.25;
+    float n = clamp(floor(mix(clamp(count, 2.0, 8.0), float(MAX_SHAPES), safeGrowCount) + 0.5), 1.0, float(MAX_SHAPES));
+    float k = (op == 1) ? 0.0 : safeWarpMelt * 0.25;
 
     float d = field(p, t, n, k, seedTo, aspectRatio);
     if (gliding)
     {
-        // A blend of two fields can flatten out where their slopes oppose, leaving a
-        // wide patch within a pixel of an edge that draws as a grey smear. Dividing by
-        // the slope (per pixel, capped) turns it back into a distance for the edges.
-        d = mix(field(p, t, n, k, gs.x, aspectRatio), d, blend);
-        float slope = length(vec2(dFdx(d), dFdy(d))) * RENDERSIZE.y;
+        d = mix(field(p, t, n, k, seedFrom, aspectRatio), d, blend);
+        float slope = length(vec2(dFdx(d), dFdy(d))) * safeRes.y;
         d /= clamp(slope, 0.2, 1.0);
     }
 
-    // After Warp or Melt the field is only an estimate of distance, so edges are
-    // smoothed by how fast d actually changes per pixel rather than a fixed width.
-    // Capped at a few pixels, or the jumps between Fuzz Block's cells would smear
-    // grey. While Block is on, every pixel in a cell shares one distance, so a cell
-    // whose centre sits on an edge would turn uniformly grey: cut edges hard instead.
-    float px = 1.0 / RENDERSIZE.y;
-    float aa = (fuzzBlock > 0.0) ? 1e-5 : clamp(fwidth(d), px, 4.0 * px);
+    float px = 1.0 / safeRes.y;
+    float aa = (safeFuzzBlock > 0.0) ? 1e-5 : clamp(fwidth(d), px, 4.0 * px);
 
-    // Grow: Rings adds echo lines outside the figure in every shade, and packs the
-    // contour rings tighter in Contours.
-    float spacing = mix(0.1, 0.02, growRings);
-    float echoes  = floor(growRings * 6.0 + 0.5);
+    float spacing = max(mix(0.1, 0.02, safeGrowRings), 1e-3);
+    float echoes  = floor(safeGrowRings * 6.0 + 0.5);
 
     float v;
     if (shade == 0)
         v = 1.0 - smoothstep(-aa, aa, d);
     else
-        v = 1.0 - smoothstep(-aa, aa, abs(d) - lineWidth);
+        v = 1.0 - smoothstep(-aa, aa, abs(d) - safeLineWidth);
 
     if (shade == 2 || echoes > 0.0)
     {
         float l = abs(fract(d / spacing + 0.5) - 0.5) * spacing;
-        float la = (fuzzBlock > 0.0) ? 1e-5 : clamp(fwidth(l), px, 4.0 * px);
-        float w = min(lineWidth, spacing * 0.25);   // keep dense rings from merging into grey
+        float la = (safeFuzzBlock > 0.0) ? 1e-5 : clamp(fwidth(l), px, 4.0 * px);
+        float w = min(safeLineWidth, spacing * 0.25);
         float ring = 1.0 - smoothstep(w - la, w + la, l);
         float inside = (shade == 2) ? 1.0 - step(0.0, d) : 0.0;
         float outside = step(0.0, d) * (1.0 - step((echoes + 0.5) * spacing, d));
@@ -322,5 +302,5 @@ void main()
 
     if (invertGround)
         v = 1.0 - v;
-    gl_FragColor = vec4(vec3(v), 1.0);
+    gl_FragColor = vec4(vec3(clamp(v, 0.0, 1.0)), 1.0);
 }
