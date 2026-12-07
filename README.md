@@ -1,8 +1,20 @@
 # video-feedback-tools
 
+** VERIFCATION LEVEL: NON-PRODUCTION** local play tested only
+**
+** Code is here for review and reference and is not production quality
+** Some useful mathametical tricks in here
+** It's RUST! so it's safe! try grep'ing for unsafe and contemplate
+**
+** It's not crashing for me, but not recommended for the risk-averse
+** and do not recommend for situations where failure is not acceptable
+** this is very much "there is a plan B ready to go software"
+
 FFGL plugin suite for Resolume — real-time fragment shaders for live visual performance. Started as a reactive Voronoi surface (the project was called voronoi-reactive-shader until v0.9.0), grew into a modular toolkit of feedback transforms, temporal effects, and chaos-theory primitives.
 
 *Designer's note:* This project is complicated. The ideas, inspiration, testing, and taste are human. The implementation is AI generated. It's hard to reconcile this. The only solution that seems fair is to be transparent about it. Where possible, I made the choice that since the code was generated from amalgamations of public code without attribution, the output should be shared without attribution. From the public, to the public.
+
+**
 
 **[Design, Development, and Ethics](./DESIGN_AND_DEVELOPMENT.md)** - Notes about the development process.
 
