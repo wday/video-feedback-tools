@@ -108,8 +108,8 @@ pub struct Passes {
 
 impl Passes {
     pub fn new() -> Self {
-        let write = ShaderProgram::new(FS_WRITE);
-        let output = OutputProgram::new();
+        let write = ShaderProgram::try_new(FS_WRITE).expect("compile write.frag.glsl");
+        let output = OutputProgram::try_new().expect("compile output.frag.glsl");
         let quad = QuadGeometry::new();
         // Attribute locations are identical across the programs (shared VS); set
         // the quad's attribs up against each so any of them can draw it.

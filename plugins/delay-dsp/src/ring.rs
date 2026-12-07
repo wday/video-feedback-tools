@@ -63,11 +63,11 @@ impl Ring {
     /// oldest live layer, one full lap (`loop_length` frames) back. Mirrors
     /// `delay-tap::draw_tap`.
     ///
-    /// Defined as the slot the Write will next advance into, i.e. `(write_slot +
-    /// 1) mod buf_size`. Since `buf_size = loop_length + 1`, this equals the spec
-    /// form `(frame_index − loop_length) mod buf_size`, and it is always `!=
-    /// write_slot` (buf_size ≥ 2) — the read never aliases this frame's write, so
-    /// draw order does not affect timing.
+    /// Defined as the slot the Write will next advance into, i.e.
+    /// `(write_slot + 1) mod buf_size`. Since `buf_size = loop_length + 1`, this
+    /// equals the spec form `(frame_index − loop_length) mod buf_size`, and it
+    /// never aliases `write_slot` (`buf_size >= 2`), so draw order does not
+    /// affect timing.
     #[inline]
     pub fn read_slot(&self, frame_index: u64) -> u32 {
         (self.write_slot(frame_index) + 1) % self.buf_size()

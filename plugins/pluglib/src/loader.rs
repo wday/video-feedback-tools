@@ -1,48 +1,68 @@
 //! Runtime loader that binds delay-core's C ABI from the plugin's own directory.
 //!
-//! Why runtime-load instead of a static import: on Windows the loader does NOT
-//! search a plugin DLL's own folder when resolving that DLL's static imports, so
-//! a static import of delay_core.dll would fail to load from Resolume's plugin
-//! folder. The fix (proven in a standalone Windows spike): find this
-//! module's directory from a code address inside it, then load the sibling
-//! delay_core by absolute path. Two plugins loading the same absolute path share
-//! ONE delay_core (the loader refcounts by canonical path) — hence one registry.
+//! Degrades cleanly (`None`) instead of panicking/aborting Resolume if `delay_core`
+//! is missing, quarantined, blocked, or has a mismatched ABI version.
 
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
+/// Expected `dc_abi_version()` exported by `delay-core`.
+pub const EXPECTED_DC_ABI_VERSION: u32 = 2;
+
 /// Bound delay-core entry points. Signatures MUST match delay-core's `dc_*`.
 pub struct Api {
+    pub abi_version: extern "C" fn() -> u32,
     pub buffer_depth: extern "C" fn() -> u32,
     pub acquire: extern "C" fn(usize),
     pub release: extern "C" fn(usize),
     pub frame_tick: extern "C" fn(usize, u32, u32, u32, u64) -> u32,
     pub tex: extern "C" fn(usize) -> u32,
+    pub tex_width: extern "C" fn(usize) -> u32,
+    pub tex_height: extern "C" fn(usize) -> u32,
     pub frame_index: extern "C" fn(usize) -> u64,
     pub buf_size: extern "C" fn(usize) -> u32,
 }
-// The bound fn pointers live in one process; sharing the table across threads is
-// sound (delay-core does its own locking).
+
+// SAFETY: Bound `extern "C"` function pointers reside in the loaded process image and
+// `delay-core` synchronizes all internal state behind its own mutex.
 unsafe impl Sync for Api {}
+// SAFETY: See `Sync` safety comment above.
 unsafe impl Send for Api {}
 
-static API: OnceLock<Api> = OnceLock::new();
+static API: OnceLock<Option<Api>> = OnceLock::new();
 
-/// A symbol inside this rlib — and therefore inside the plugin DLL it is linked
-/// into. Its address is how we locate the plugin's own module/directory.
 fn marker() {}
 
-/// Load delay-core (once) and return its bound C ABI.
-pub fn api() -> &'static Api {
-    API.get_or_init(load)
+pub(crate) fn verify_abi_version(
+    core_name: &str,
+    expected: u32,
+    actual: u32,
+) -> Result<(), String> {
+    if actual == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "{core_name} ABI version mismatch: plugin expects v{expected}, core exported v{actual} (redeploy plugins and core together)"
+        ))
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Windows — the deployment target. Proven in spike-win.
-// ---------------------------------------------------------------------------
+/// Attempt to load `delay-core` once. Logs the exact OS/symbol/ABI failure and returns
+/// `None` so plugins degrade cleanly to passthrough rather than crashing the host.
+pub fn api() -> Option<&'static Api> {
+    API.get_or_init(|| match try_load() {
+        Ok(bound) => Some(bound),
+        Err(err) => {
+            tracing::error!("delay-core unavailable, degrading to passthrough: {err}");
+            None
+        }
+    })
+    .as_ref()
+}
+
 #[cfg(windows)]
-fn load() -> Api {
-    use std::ffi::{OsStr, OsString};
+fn try_load() -> Result<Api, String> {
+    use std::ffi::{CStr, OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
 
@@ -51,71 +71,140 @@ fn load() -> Api {
         fn GetModuleHandleExW(flags: u32, module_name: *const u16, phmodule: *mut Hmodule) -> i32;
         fn GetModuleFileNameW(hmodule: Hmodule, filename: *mut u16, size: u32) -> u32;
         fn LoadLibraryExW(name: *const u16, file: Hmodule, flags: u32) -> Hmodule;
+        fn FreeLibrary(hmodule: Hmodule) -> i32;
         fn GetProcAddress(hmodule: Hmodule, name: *const u8) -> *mut c_void;
         fn GetLastError() -> u32;
     }
+
     const FROM_ADDRESS: u32 = 0x0000_0004;
     const UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
-    const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    unsafe fn sym(hcore: Hmodule, name: &'static CStr) -> Result<*mut c_void, String> {
+        // SAFETY: `hcore` is a valid loaded module handle and `name` is NUL-terminated.
+        let p = unsafe { GetProcAddress(hcore, name.as_ptr().cast::<u8>()) };
+        if p.is_null() {
+            // SAFETY: Win32 thread-local error code query.
+            let err = unsafe { GetLastError() };
+            Err(format!(
+                "missing symbol {:?} in delay_core.dll (Win32 error {err})",
+                name
+            ))
+        } else {
+            Ok(p)
+        }
+    }
+
+    // SAFETY: Win32 module lookup and symbol resolution against explicit absolute DLL path.
     unsafe {
-        // 1. This plugin's HMODULE from a code address inside it.
-        let addr = marker as *const u16;
+        let addr = marker as *const () as *const u16;
         let mut hmod: Hmodule = std::ptr::null_mut();
         let ok = GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, addr, &mut hmod);
-        assert!(ok != 0, "GetModuleHandleExW failed (err {})", GetLastError());
+        if ok == 0 || hmod.is_null() {
+            return Err(format!("GetModuleHandleExW failed (Win32 error {})", GetLastError()));
+        }
 
-        // 2. The plugin's own path -> its directory.
-        let mut buf = [0u16; 32768];
+        // Heap-allocated 32K wide-char buffer (avoids 64 KiB stack frame) with truncation check.
+        let mut buf = vec![0u16; 32768];
         let n = GetModuleFileNameW(hmod, buf.as_mut_ptr(), buf.len() as u32);
-        assert!(n > 0, "GetModuleFileNameW failed (err {})", GetLastError());
-        let path = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
-        let dir = path.parent().expect("plugin module has no parent dir");
+        if n == 0 || (n as usize) >= buf.len() {
+            return Err(format!(
+                "GetModuleFileNameW failed or truncated (n={n}, Win32 error {})",
+                GetLastError()
+            ));
+        }
 
-        // 3. Load the sibling delay_core.dll by absolute path.
+        let path = PathBuf::from(OsString::from_wide(&buf[..n as usize]));
+        if !path.is_absolute() {
+            return Err(format!("plugin module path is not absolute: {}", path.display()));
+        }
+        let Some(dir) = path.parent() else {
+            return Err(format!("plugin module has no parent directory: {}", path.display()));
+        };
+
         let core = dir.join("delay_core.dll");
         let core_w = wide(core.as_os_str());
-        let hcore = LoadLibraryExW(core_w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
-        assert!(
-            !hcore.is_null(),
-            "LoadLibraryExW failed for {} (err {})",
-            core.display(),
-            GetLastError()
+        let hcore = LoadLibraryExW(
+            core_w.as_ptr(),
+            std::ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
         );
-
-        macro_rules! proc {
-            ($n:literal) => {{
-                let p = GetProcAddress(hcore, concat!($n, "\0").as_ptr());
-                assert!(!p.is_null(), concat!("GetProcAddress ", $n, " failed"));
-                std::mem::transmute(p)
-            }};
+        if hcore.is_null() {
+            return Err(format!(
+                "LoadLibraryExW failed for {} (Win32 error {})",
+                core.display(),
+                GetLastError()
+            ));
         }
-        Api {
-            buffer_depth: proc!("dc_buffer_depth"),
-            acquire: proc!("dc_acquire"),
-            release: proc!("dc_release"),
-            frame_tick: proc!("dc_frame_tick"),
-            tex: proc!("dc_tex"),
-            frame_index: proc!("dc_frame_index"),
-            buf_size: proc!("dc_buf_size"),
+
+        let bind_all = || -> Result<Api, String> {
+            let abi_ptr = sym(hcore, c"dc_abi_version")?;
+            let abi_version =
+                std::mem::transmute::<*mut c_void, extern "C" fn() -> u32>(abi_ptr);
+            verify_abi_version("delay_core", EXPECTED_DC_ABI_VERSION, abi_version())?;
+
+            Ok(Api {
+                abi_version,
+                buffer_depth: std::mem::transmute::<*mut c_void, extern "C" fn() -> u32>(sym(
+                    hcore,
+                    c"dc_buffer_depth",
+                )?),
+                acquire: std::mem::transmute::<*mut c_void, extern "C" fn(usize)>(sym(
+                    hcore,
+                    c"dc_acquire",
+                )?),
+                release: std::mem::transmute::<*mut c_void, extern "C" fn(usize)>(sym(
+                    hcore,
+                    c"dc_release",
+                )?),
+                frame_tick: std::mem::transmute::<
+                    *mut c_void,
+                    extern "C" fn(usize, u32, u32, u32, u64) -> u32,
+                >(sym(hcore, c"dc_frame_tick")?),
+                tex: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u32>(sym(
+                    hcore,
+                    c"dc_tex",
+                )?),
+                tex_width: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u32>(sym(
+                    hcore,
+                    c"dc_tex_width",
+                )?),
+                tex_height: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u32>(sym(
+                    hcore,
+                    c"dc_tex_height",
+                )?),
+                frame_index: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u64>(sym(
+                    hcore,
+                    c"dc_frame_index",
+                )?),
+                buf_size: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u32>(sym(
+                    hcore,
+                    c"dc_buf_size",
+                )?),
+            })
+        };
+
+        match bind_all() {
+            Ok(api) => Ok(api),
+            Err(err) => {
+                let _ = FreeLibrary(hcore);
+                Err(err)
+            }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unix (macOS / Linux). dladdr gives this module's path; dlopen the core by
-// absolute path (the @loader_path/$ORIGIN analog, done explicitly). On macOS the
-// module sits inside a .bundle, so `core_dir` steps out to the folder holding it.
-// ---------------------------------------------------------------------------
 #[cfg(unix)]
-fn load() -> Api {
-    use std::ffi::{CStr, CString};
+fn try_load() -> Result<Api, String> {
+    use std::ffi::{CStr, CString, OsStr};
     use std::os::raw::{c_char, c_int};
-    use std::path::PathBuf;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
     #[repr(C)]
     struct DlInfo {
@@ -124,18 +213,55 @@ fn load() -> Api {
         dli_sname: *const c_char,
         dli_saddr: *mut c_void,
     }
+
     extern "C" {
         fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
         fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
+        fn dlerror() -> *const c_char;
     }
-    const RTLD_NOW: c_int = 2;
+
+    const RTLD_NOW: c_int = 0x2;
+    #[cfg(target_os = "macos")]
+    const RTLD_LOCAL: c_int = 0x4;
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_LOCAL: c_int = 0x0;
 
     #[cfg(target_os = "macos")]
     const CORE_FILE: &str = "libdelay_core.dylib";
     #[cfg(not(target_os = "macos"))]
     const CORE_FILE: &str = "libdelay_core.so";
 
+    unsafe fn last_dlerror() -> String {
+        // SAFETY: `dlerror` returns either NULL or a thread-local NUL-terminated error string.
+        let p = unsafe { dlerror() };
+        if p.is_null() {
+            "unknown dlerror".to_string()
+        } else {
+            // SAFETY: Non-null C string returned by `dlerror`.
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+        }
+    }
+
+    unsafe fn sym(hcore: *mut c_void, name: &'static CStr) -> Result<*mut c_void, String> {
+        // SAFETY: Clear prior thread-local dynamic linker error state before `dlsym`.
+        unsafe {
+            let _ = dlerror();
+        }
+        // SAFETY: `hcore` is a valid `dlopen` handle and `name` is NUL-terminated.
+        let p = unsafe { dlsym(hcore, name.as_ptr()) };
+        if p.is_null() {
+            // SAFETY: Reads the error string from the failed `dlsym`.
+            let err = unsafe { last_dlerror() };
+            Err(format!("dlsym {:?} failed: {err}", name))
+        } else {
+            Ok(p)
+        }
+    }
+
+    // SAFETY: Queries current DSO path via `dladdr`, validates absolute path, and loads
+    // sibling `delay_core` with `RTLD_NOW | RTLD_LOCAL`.
     unsafe {
         let mut info = DlInfo {
             dli_fname: std::ptr::null(),
@@ -143,32 +269,89 @@ fn load() -> Api {
             dli_sname: std::ptr::null(),
             dli_saddr: std::ptr::null_mut(),
         };
-        let ok = dladdr(marker as *const c_void, &mut info);
-        assert!(ok != 0 && !info.dli_fname.is_null(), "dladdr failed for plugin module");
-        let path = PathBuf::from(CStr::from_ptr(info.dli_fname).to_string_lossy().into_owned());
-        let dir = crate::core_dir(&path);
+        let ok = dladdr(marker as *const () as *const c_void, &mut info);
+        if ok == 0 || info.dli_fname.is_null() {
+            return Err("dladdr failed to resolve plugin module path".to_string());
+        }
+
+        let raw_bytes = CStr::from_ptr(info.dli_fname).to_bytes();
+        let module_path = Path::new(OsStr::from_bytes(raw_bytes));
+        if !module_path.is_absolute() {
+            return Err(format!(
+                "dladdr returned non-absolute module path: {}",
+                module_path.display()
+            ));
+        }
+        let Some(dir) = crate::core_dir(module_path) else {
+            return Err(format!(
+                "plugin module has no parent directory: {}",
+                module_path.display()
+            ));
+        };
 
         let core = dir.join(CORE_FILE);
-        let core_c = CString::new(core.to_string_lossy().as_bytes()).unwrap();
-        let hcore = dlopen(core_c.as_ptr(), RTLD_NOW);
-        assert!(!hcore.is_null(), "dlopen failed for {}", core.display());
+        let core_c = CString::new(core.as_os_str().as_bytes())
+            .map_err(|_| format!("core path contains interior NUL: {}", core.display()))?;
 
-        macro_rules! proc {
-            ($n:literal) => {{
-                let name = CString::new($n).unwrap();
-                let p = dlsym(hcore, name.as_ptr());
-                assert!(!p.is_null(), concat!("dlsym ", $n, " failed"));
-                std::mem::transmute(p)
-            }};
+        let _ = dlerror();
+        let hcore = dlopen(core_c.as_ptr(), RTLD_NOW | RTLD_LOCAL);
+        if hcore.is_null() {
+            return Err(format!("dlopen failed for {}: {}", core.display(), last_dlerror()));
         }
-        Api {
-            buffer_depth: proc!("dc_buffer_depth"),
-            acquire: proc!("dc_acquire"),
-            release: proc!("dc_release"),
-            frame_tick: proc!("dc_frame_tick"),
-            tex: proc!("dc_tex"),
-            frame_index: proc!("dc_frame_index"),
-            buf_size: proc!("dc_buf_size"),
+
+        let bind_all = || -> Result<Api, String> {
+            let abi_ptr = sym(hcore, c"dc_abi_version")?;
+            let abi_version =
+                std::mem::transmute::<*mut c_void, extern "C" fn() -> u32>(abi_ptr);
+            verify_abi_version("delay_core", EXPECTED_DC_ABI_VERSION, abi_version())?;
+
+            Ok(Api {
+                abi_version,
+                buffer_depth: std::mem::transmute::<*mut c_void, extern "C" fn() -> u32>(sym(
+                    hcore,
+                    c"dc_buffer_depth",
+                )?),
+                acquire: std::mem::transmute::<*mut c_void, extern "C" fn(usize)>(sym(
+                    hcore,
+                    c"dc_acquire",
+                )?),
+                release: std::mem::transmute::<*mut c_void, extern "C" fn(usize)>(sym(
+                    hcore,
+                    c"dc_release",
+                )?),
+                frame_tick: std::mem::transmute::<
+                    *mut c_void,
+                    extern "C" fn(usize, u32, u32, u32, u64) -> u32,
+                >(sym(hcore, c"dc_frame_tick")?),
+                tex: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u32>(sym(
+                    hcore,
+                    c"dc_tex",
+                )?),
+                tex_width: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u32>(sym(
+                    hcore,
+                    c"dc_tex_width",
+                )?),
+                tex_height: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u32>(sym(
+                    hcore,
+                    c"dc_tex_height",
+                )?),
+                frame_index: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u64>(sym(
+                    hcore,
+                    c"dc_frame_index",
+                )?),
+                buf_size: std::mem::transmute::<*mut c_void, extern "C" fn(usize) -> u32>(sym(
+                    hcore,
+                    c"dc_buf_size",
+                )?),
+            })
+        };
+
+        match bind_all() {
+            Ok(api) => Ok(api),
+            Err(err) => {
+                let _ = dlclose(hcore);
+                Err(err)
+            }
         }
     }
 }

@@ -4,10 +4,6 @@ use pluglib::{QuadGeometry, ShaderProgram};
 
 static FS_READ: &str = include_str!("shaders/read.frag.glsl");
 
-/// The Varispeed Read pass: Catmull-Rom interpolate four ring layers (`u_frac`)
-/// then blend with the live source (Dry/Wet, Blend Space). Input → unit 0 (sampler2D), buffer →
-/// unit 1 (sampler2DArray). Leaves unit 0 active with nothing bound (host expects
-/// unit-0 usable).
 pub struct ReadShaders {
     prog: ShaderProgram,
     loc_input: GLint,
@@ -22,16 +18,14 @@ pub struct ReadShaders {
 }
 
 impl ReadShaders {
-    pub fn new() -> Self {
-        let prog = ShaderProgram::new(FS_READ);
+    pub fn try_new() -> Result<Self, String> {
+        let prog = ShaderProgram::try_new(FS_READ)?;
         let quad = QuadGeometry::new();
         quad.setup_attrs(prog.program);
 
         let loc_input = prog.uniform_loc("u_input");
         let loc_uv_scale = prog.uniform_loc("u_uv_scale");
         let loc_buffer = prog.uniform_loc("u_buffer");
-        // Four scalars, not a float[4] — see the note in read.frag.glsl. Order
-        // matches the Sample taps: prev, layer0, layer1, next.
         let loc_layers = [
             prog.uniform_loc("u_layer_prev"),
             prog.uniform_loc("u_layer0"),
@@ -43,7 +37,7 @@ impl ReadShaders {
         let loc_wet = prog.uniform_loc("u_wet");
         let loc_gamma = prog.uniform_loc("u_gamma");
 
-        Self {
+        Ok(Self {
             prog,
             loc_input,
             loc_uv_scale,
@@ -54,11 +48,9 @@ impl ReadShaders {
             loc_wet,
             loc_gamma,
             quad,
-        }
+        })
     }
 
-    /// Draw into the currently bound FBO. `buffer_tex` may be 0 (samples black) —
-    /// pass `wet = 0.0` for a clean passthrough of `input_tex` (empty buffer).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -72,6 +64,7 @@ impl ReadShaders {
         gamma: f32,
     ) {
         self.prog.use_program();
+        // SAFETY: Binds unit-0/unit-1 textures and sets uniforms on the active GL render thread.
         unsafe {
             gl::ActiveTexture(gl::TEXTURE0);
             gl::BindTexture(gl::TEXTURE_2D, input_tex);
@@ -90,6 +83,7 @@ impl ReadShaders {
             gl::Uniform1f(self.loc_gamma, gamma);
         }
         self.quad.draw();
+        // SAFETY: Unbinds temporary sampler bindings before returning.
         unsafe {
             gl::BindTexture(gl::TEXTURE_2D_ARRAY, 0);
             gl::ActiveTexture(gl::TEXTURE0);

@@ -1,7 +1,8 @@
-use std::ffi::CString;
 use std::sync::LazyLock;
 
-use ffgl_core::parameters::{ParamInfo, ParameterTypes, SimpleParamInfo};
+use ffgl_core::parameters::{
+    ParamInfo, ParameterTypes, SimpleParamInfo, FALLBACK_PARAM_INFO,
+};
 
 pub const NUM_PARAMS: usize = 11;
 pub const PARAM_SCALE: usize = 0;
@@ -16,9 +17,6 @@ pub const PARAM_TRANSLATE_Y: usize = 8;
 pub const PARAM_EDGES: usize = 9;
 pub const PARAM_FOLD: usize = 10;
 
-// Option element values are spread across the host's 0..1 parameter range (the
-// convention the other plugins here use), and decoded back to the shader's 0..3
-// selector by `edges()`.
 pub const EDGE_SOFT_CLIP: f32 = 0.0;
 pub const EDGE_MIRROR_PLANE: f32 = 1.0 / 3.0;
 pub const EDGE_MIRROR_TILE: f32 = 2.0 / 3.0;
@@ -26,98 +24,96 @@ pub const EDGE_MIRROR_BOX: f32 = 1.0;
 
 static PARAM_INFOS: LazyLock<[SimpleParamInfo; NUM_PARAMS]> = LazyLock::new(|| {
     [
-        // 0: Scale (0.5x to 2.0x, exponential)
         SimpleParamInfo {
-            name: CString::new("Scale").unwrap(),
+            name: c"Scale".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 1.0x
+            default: Some(0.5),
             ..Default::default()
         },
-        // 1: Perspective (camera distance; 0 is near-orthographic)
         SimpleParamInfo {
-            name: CString::new("Perspective").unwrap(),
+            name: c"Perspective".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // d ~ 2.1
+            default: Some(0.5),
             ..Default::default()
         },
-        // 2: Rotate X (-180 to +180 degrees)
         SimpleParamInfo {
-            name: CString::new("Rotate X").unwrap(),
+            name: c"Rotate X".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 0
+            default: Some(0.5),
             ..Default::default()
         },
-        // 3: Rotate Y (-180 to +180 degrees)
         SimpleParamInfo {
-            name: CString::new("Rotate Y").unwrap(),
+            name: c"Rotate Y".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 0
+            default: Some(0.5),
             ..Default::default()
         },
-        // 4: Rotate Z (-180 to +180 degrees, rigid/aspect-correct)
         SimpleParamInfo {
-            name: CString::new("Rotate Z").unwrap(),
+            name: c"Rotate Z".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 0
+            default: Some(0.5),
             ..Default::default()
         },
-        // 5: Anamorph Rot (-180 to +180 degrees, raw uv space)
         SimpleParamInfo {
-            name: CString::new("Anamorph Rot").unwrap(),
+            name: c"Anamorph Rot".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 0
+            default: Some(0.5),
             ..Default::default()
         },
-        // 6: Swirl (-2.0 to +2.0 radians)
         SimpleParamInfo {
-            name: CString::new("Swirl").unwrap(),
+            name: c"Swirl".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 0
+            default: Some(0.5),
             ..Default::default()
         },
-        // 7: Translate X (-1.0 to +1.0)
         SimpleParamInfo {
-            name: CString::new("Translate X").unwrap(),
+            name: c"Translate X".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 0
+            default: Some(0.5),
             ..Default::default()
         },
-        // 8: Translate Y (-1.0 to +1.0)
         SimpleParamInfo {
-            name: CString::new("Translate Y").unwrap(),
+            name: c"Translate Y".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 0
+            default: Some(0.5),
             ..Default::default()
         },
-        // 9: Edges (soft clip / three mirror folds)
         SimpleParamInfo {
-            name: CString::new("Edges").unwrap(),
+            name: c"Edges".to_owned(),
             param_type: ParameterTypes::Option,
-            default: Some(0.0), // Soft Clip
+            default: Some(0.0),
             elements: Some(vec![
-                (CString::new("Soft Clip").unwrap(), EDGE_SOFT_CLIP),
-                (CString::new("Mirror Plane").unwrap(), EDGE_MIRROR_PLANE),
-                (CString::new("Mirror Tile").unwrap(), EDGE_MIRROR_TILE),
-                (CString::new("Mirror Box").unwrap(), EDGE_MIRROR_BOX),
+                (c"Soft Clip".to_owned(), EDGE_SOFT_CLIP),
+                (c"Mirror Plane".to_owned(), EDGE_MIRROR_PLANE),
+                (c"Mirror Tile".to_owned(), EDGE_MIRROR_TILE),
+                (c"Mirror Box".to_owned(), EDGE_MIRROR_BOX),
             ]),
             ..Default::default()
         },
-        // 10: Fold Tile (0.25x to 4.0x, exponential)
         SimpleParamInfo {
-            name: CString::new("Fold Tile").unwrap(),
+            name: c"Fold Tile".to_owned(),
             param_type: ParameterTypes::Standard,
-            default: Some(0.5), // 1.0x
+            default: Some(0.5),
             ..Default::default()
         },
     ]
 });
 
 pub fn param_info(index: usize) -> &'static dyn ParamInfo {
-    &PARAM_INFOS[index]
+    PARAM_INFOS
+        .get(index)
+        .map(|p| p as &dyn ParamInfo)
+        .unwrap_or(&FALLBACK_PARAM_INFO)
 }
 
 pub struct Transform3DParams {
     values: [f32; NUM_PARAMS],
+}
+
+impl Default for Transform3DParams {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Transform3DParams {
@@ -128,68 +124,55 @@ impl Transform3DParams {
     }
 
     pub fn get(&self, index: usize) -> f32 {
-        self.values[index]
+        self.values.get(index).copied().unwrap_or(0.0)
     }
 
     pub fn set(&mut self, index: usize, value: f32) {
-        if index < NUM_PARAMS {
-            self.values[index] = value.clamp(0.0, 1.0);
+        if !value.is_finite() {
+            return;
+        }
+        if let Some(slot) = self.values.get_mut(index) {
+            *slot = value.clamp(0.0, 1.0);
         }
     }
 
-    /// Scale: 0.0 -> 0.5x, 0.5 -> 1.0x, 1.0 -> 2.0x (exponential)
     pub fn scale(&self) -> f32 {
         2.0_f32.powf(self.values[PARAM_SCALE] * 2.0 - 1.0)
     }
 
-    /// Camera distance in world units, where the frame is 1.0 tall.
-    ///
-    /// 0.0 -> 12.6 (near-orthographic: an X tilt reads as a vertical squash with
-    /// no vanishing point), 0.5 -> 2.1, 1.0 -> 0.6 (wide-angle tunnel). Cubic
-    /// rather than exponential: the useful range is all at the near end.
     pub fn perspective(&self) -> f32 {
         let v = 1.0 - self.values[PARAM_PERSPECTIVE];
         0.6 + 12.0 * v * v * v
     }
 
-    /// Rotate X in radians: 0.0 -> -pi, 0.5 -> 0, 1.0 -> +pi
     pub fn rot_x(&self) -> f32 {
         (self.values[PARAM_ROT_X] * 2.0 - 1.0) * std::f32::consts::PI
     }
 
-    /// Rotate Y in radians: 0.0 -> -pi, 0.5 -> 0, 1.0 -> +pi
     pub fn rot_y(&self) -> f32 {
         (self.values[PARAM_ROT_Y] * 2.0 - 1.0) * std::f32::consts::PI
     }
 
-    /// Rotate Z in radians: 0.0 -> -pi, 0.5 -> 0, 1.0 -> +pi
     pub fn rot_z(&self) -> f32 {
         (self.values[PARAM_ROT_Z] * 2.0 - 1.0) * std::f32::consts::PI
     }
 
-    /// Anamorphic rotation in radians: 0.0 -> -pi, 0.5 -> 0, 1.0 -> +pi
     pub fn anamorph(&self) -> f32 {
         (self.values[PARAM_ANAMORPH] * 2.0 - 1.0) * std::f32::consts::PI
     }
 
-    /// Swirl: 0.0 -> -2.0, 0.5 -> 0, 1.0 -> +2.0
     pub fn swirl(&self) -> f32 {
         (self.values[PARAM_SWIRL] * 2.0 - 1.0) * 2.0
     }
 
-    /// Translate X: 0.0 -> -1.0, 0.5 -> 0, 1.0 -> +1.0
     pub fn translate_x(&self) -> f32 {
         self.values[PARAM_TRANSLATE_X] * 2.0 - 1.0
     }
 
-    /// Translate Y: 0.0 -> -1.0, 0.5 -> 0, 1.0 -> +1.0
     pub fn translate_y(&self) -> f32 {
         self.values[PARAM_TRANSLATE_Y] * 2.0 - 1.0
     }
 
-    /// Edges mode as the shader's 0..3 selector: 0 soft clip, 1 mirror plane,
-    /// 2 mirror tile, 3 mirror box. Thresholds sit midway between the four
-    /// element values (0, 1/3, 2/3, 1).
     pub fn edges(&self) -> f32 {
         let v = self.values[PARAM_EDGES];
         if v < 1.0 / 6.0 {
@@ -203,8 +186,23 @@ impl Transform3DParams {
         }
     }
 
-    /// Mirror cell size in frames: 0.0 -> 0.25x, 0.5 -> 1.0x, 1.0 -> 4.0x
     pub fn fold(&self) -> f32 {
         2.0_f32.powf(self.values[PARAM_FOLD] * 4.0 - 2.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_bounds_and_nan_rejection() {
+        let mut p = Transform3DParams::new();
+        assert_eq!(p.get(99), 0.0);
+        assert_eq!(param_info(99).name(), c"");
+        p.set(PARAM_SCALE, f32::NAN);
+        assert!((p.scale() - 1.0).abs() < 1e-6);
+        p.set(PARAM_SCALE, 2.0);
+        assert!((p.scale() - 2.0).abs() < 1e-6);
     }
 }

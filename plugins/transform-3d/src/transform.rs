@@ -1,7 +1,9 @@
-use gl::types::*;
-
 use ffgl_core::handler::simplified::SimpleFFGLInstance;
 use ffgl_core::{FFGLData, GLInput};
+
+use pluglib::{
+    ensure_gl_loaded, extract_valid_input_texture, passthrough_blit, GlStateGuard,
+};
 
 use crate::params::{self, Transform3DParams, NUM_PARAMS};
 use crate::shader::{TransformShader, Uniforms};
@@ -9,66 +11,55 @@ use crate::shader::{TransformShader, Uniforms};
 pub struct Transform3D {
     params: Transform3DParams,
     shader: Option<TransformShader>,
+    shader_failed: bool,
 }
 
 impl SimpleFFGLInstance for Transform3D {
-    fn new(inst_data: &FFGLData) -> Self {
-        gl_loader::init_gl();
-        gl::load_with(|s| gl_loader::get_proc_address(s).cast());
-        let _ = inst_data;
-
+    fn new(_inst_data: &FFGLData) -> Self {
         Self {
             params: Transform3DParams::new(),
             shader: None,
+            shader_failed: false,
         }
     }
 
     fn draw(&mut self, _data: &FFGLData, frame_data: GLInput) {
-        if self.shader.is_none() {
-            self.shader = Some(TransformShader::new());
+        let Some(tex_in) = extract_valid_input_texture(&frame_data) else {
+            return;
+        };
+        if !ensure_gl_loaded() {
+            return;
         }
 
-        let (input_tex, uv_scale, texel, aspect) = if !frame_data.textures.is_empty() {
-            let t = &frame_data.textures[0];
-            let uv_scale = [
-                t.Width as f32 / t.HardwareWidth as f32,
-                t.Height as f32 / t.HardwareHeight as f32,
-            ];
-            let texel = [
-                1.0 / t.HardwareWidth as f32,
-                1.0 / t.HardwareHeight as f32,
-            ];
-            // CONTENT aspect, not hardware: the NPOT padding must not tilt the
-            // perspective. Guard against a zero-height texture on the first frame.
-            let aspect = if t.Height > 0 {
-                t.Width as f32 / t.Height as f32
-            } else {
-                1.0
-            };
-            (t.Handle as GLuint, uv_scale, texel, aspect)
-        } else {
-            unsafe {
-                gl::ClearColor(0.0, 0.0, 0.0, 1.0);
-                gl::Clear(gl::COLOR_BUFFER_BIT);
+        let guard = GlStateGuard::save_and_prepare();
+
+        if self.shader.is_none() && !self.shader_failed {
+            match TransformShader::try_new() {
+                Ok(s) => {
+                    self.shader = Some(s);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "transform-3d shader init failed, latching passthrough: {err}"
+                    );
+                    self.shader_failed = true;
+                }
             }
+        }
+
+        let Some(shader) = self.shader.as_ref() else {
+            passthrough_blit(
+                tex_in.handle,
+                tex_in.width,
+                tex_in.height,
+                guard.host_draw_fbo(),
+                guard.host_viewport(),
+            );
             return;
         };
 
-        // Save host GL state
-        let scissor_was_on;
-        let blend_was_on;
-        let depth_was_on;
-        unsafe {
-            scissor_was_on = gl::IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
-            blend_was_on = gl::IsEnabled(gl::BLEND) == gl::TRUE;
-            depth_was_on = gl::IsEnabled(gl::DEPTH_TEST) == gl::TRUE;
-            gl::Disable(gl::SCISSOR_TEST);
-            gl::Disable(gl::BLEND);
-            gl::Disable(gl::DEPTH_TEST);
-        }
-
-        self.shader.as_ref().unwrap().render(
-            input_tex,
+        shader.render(
+            tex_in.handle,
             &Uniforms {
                 scale: self.params.scale(),
                 perspective: self.params.perspective(),
@@ -81,18 +72,11 @@ impl SimpleFFGLInstance for Transform3D {
                 translate_y: self.params.translate_y(),
                 edges: self.params.edges(),
                 fold: self.params.fold(),
-                aspect,
-                uv_scale,
-                texel,
+                aspect: tex_in.aspect,
+                uv_scale: tex_in.uv_scale,
+                texel: tex_in.texel,
             },
         );
-
-        // Restore host GL state
-        unsafe {
-            if scissor_was_on { gl::Enable(gl::SCISSOR_TEST); }
-            if blend_was_on { gl::Enable(gl::BLEND); }
-            if depth_was_on { gl::Enable(gl::DEPTH_TEST); }
-        }
     }
 
     fn num_params() -> usize {

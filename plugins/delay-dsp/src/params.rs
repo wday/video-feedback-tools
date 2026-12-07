@@ -6,17 +6,23 @@
 
 /// Regen response: fourth-root curve. Spreads the useful dub range (~0.90–0.99
 /// effective) across most of the knob travel. Mirrors `WriteParams::regen`
-/// (requirements `WRITE-PARAM-REGEN`). Input and output are in `[0,1]`.
+/// (requirements `WRITE-PARAM-REGEN`). Input and output are in `[0,1]`;
+/// non-finite inputs sanitize to `0.0`.
 #[inline]
 pub fn regen_curve(raw: f32) -> f32 {
-    raw.powf(0.25)
+    clamp_unit(raw).powf(0.25)
 }
 
 /// Standard `[0,1]` gain clamp used for Send / Dry / Wet and the raw Regen knob
 /// (requirements `WRITE-PARAM-SEND`, `TAP-PARAM-DRY`, `TAP-PARAM-WET`).
+/// Non-finite (`NaN` / `±Inf`) values return `0.0` rather than propagating `NaN`.
 #[inline]
 pub fn clamp_unit(v: f32) -> f32 {
-    v.clamp(0.0, 1.0)
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 #[cfg(test)]
@@ -40,17 +46,19 @@ mod tests {
 
     #[test]
     fn regen_curve_spreads_dub_range() {
-        // The design intent: the useful 0.90–0.99 *effective* decay lands across
-        // a wide swath of the knob. raw^0.25 = 0.9 at raw ~= 0.6561, and = 0.99
-        // at raw ~= 0.9606, so ~30% of the knob covers 0.90–0.99.
         assert!((regen_curve(0.6561) - 0.9).abs() < 1e-3);
         assert!((regen_curve(0.9606) - 0.99).abs() < 1e-3);
     }
 
     #[test]
-    fn clamp_unit_bounds() {
+    fn clamp_unit_bounds_and_nan_safety() {
         assert_eq!(clamp_unit(-0.5), 0.0);
         assert_eq!(clamp_unit(1.5), 1.0);
         assert_eq!(clamp_unit(0.3), 0.3);
+        assert_eq!(clamp_unit(f32::NAN), 0.0);
+        assert_eq!(clamp_unit(f32::INFINITY), 0.0);
+        assert_eq!(clamp_unit(f32::NEG_INFINITY), 0.0);
+        assert_eq!(regen_curve(f32::NAN), 0.0);
+        assert_eq!(regen_curve(-2.0), 0.0);
     }
 }

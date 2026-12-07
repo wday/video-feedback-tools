@@ -1,41 +1,48 @@
-use std::ffi::CString;
 use std::ptr;
+use std::sync::LazyLock;
 
 use gl::types::*;
 
 use ffgl_core::handler::simplified::SimpleFFGLInstance;
-use ffgl_core::parameters::{ParamInfo, ParameterTypes, SimpleParamInfo};
+use ffgl_core::parameters::{
+    ParamInfo, ParameterTypes, SimpleParamInfo, FALLBACK_PARAM_INFO,
+};
 use ffgl_core::{FFGLData, GLInput};
+
+use pluglib::{
+    ensure_gl_loaded, extract_valid_input_texture, has_current_gl_context, passthrough_blit,
+    GlStateGuard, QuadGeometry, ShaderProgram,
+};
 
 static VS_SRC: &str = include_str!("shaders/fullscreen.vert.glsl");
 static FS_SRC: &str = include_str!("shaders/slew.frag.glsl");
 
 const NUM_PARAMS: usize = 1;
 
-static PARAM_INFOS: std::sync::LazyLock<[SimpleParamInfo; NUM_PARAMS]> =
-    std::sync::LazyLock::new(|| {
-        [SimpleParamInfo {
-            name: CString::new("Rate").unwrap(),
-            param_type: ParameterTypes::Standard,
-            default: Some(0.1),
-            ..Default::default()
-        }]
-    });
+static PARAM_INFOS: LazyLock<[SimpleParamInfo; NUM_PARAMS]> = LazyLock::new(|| {
+    [SimpleParamInfo {
+        name: c"Rate".to_owned(),
+        param_type: ParameterTypes::Standard,
+        default: Some(0.1),
+        ..Default::default()
+    }]
+});
 
 pub struct SlewLimiter {
     rate: f32,
     gpu: Option<GpuState>,
+    shader_failed: bool,
 }
 
 struct GpuState {
-    program: GLuint,
-    vao: GLuint,
-    vbo: GLuint,
+    program: ShaderProgram,
+    quad: QuadGeometry,
     fbo: GLuint,
     textures: [GLuint; 2],
     tex_width: u32,
     tex_height: u32,
-    current: usize, // ping-pong index: read from current, write to 1-current
+    current: usize,
+    seeded: bool,
     loc_input: GLint,
     loc_previous: GLint,
     loc_rate: GLint,
@@ -43,57 +50,79 @@ struct GpuState {
 }
 
 impl GpuState {
-    fn new() -> Self {
-        let program = unsafe {
-            let vs = compile_shader(VS_SRC, gl::VERTEX_SHADER);
-            let fs = compile_shader(FS_SRC, gl::FRAGMENT_SHADER);
-            let p = link_program(vs, fs);
-            gl::DeleteShader(vs);
-            gl::DeleteShader(fs);
-            p
-        };
+    fn try_new() -> Result<Self, String> {
+        let program = ShaderProgram::try_new_with_vs(VS_SRC, FS_SRC)?;
+        let quad = QuadGeometry::new();
+        quad.setup_attrs(program.program);
 
-        let (vao, vbo) = create_quad(program);
+        let loc_input = program.uniform_loc("u_input");
+        let loc_previous = program.uniform_loc("u_previous");
+        let loc_rate = program.uniform_loc("u_rate");
+        let loc_uv_scale = program.uniform_loc("u_uv_scale");
 
-        let loc_input = uniform_loc(program, "u_input");
-        let loc_previous = uniform_loc(program, "u_previous");
-        let loc_rate = uniform_loc(program, "u_rate");
-        let loc_uv_scale = uniform_loc(program, "u_uv_scale");
-
-        Self {
+        Ok(Self {
             program,
-            vao,
-            vbo,
+            quad,
             fbo: 0,
             textures: [0; 2],
             tex_width: 0,
             tex_height: 0,
             current: 0,
+            seeded: false,
             loc_input,
             loc_previous,
             loc_rate,
             loc_uv_scale,
-        }
+        })
     }
 
-    fn ensure_textures(&mut self, width: u32, height: u32) {
-        if self.tex_width == width && self.tex_height == height && self.fbo != 0 {
-            return;
+    fn ensure_textures(&mut self, req_width: u32, req_height: u32) -> bool {
+        if req_width == 0 || req_height == 0 {
+            return false;
         }
 
-        // Clean up old
+        let mut max_tex: GLint = 0;
+        // SAFETY: Invoked inside `draw()` after `ensure_gl_loaded()`.
         unsafe {
-            if self.textures[0] != 0 {
+            gl::GetIntegerv(gl::MAX_TEXTURE_SIZE, &mut max_tex);
+        }
+        let max_dim = if max_tex > 0 { max_tex as u32 } else { 4096 };
+        let width = req_width.min(max_dim).max(1);
+        let height = req_height.min(max_dim).max(1);
+
+        if self.tex_width == width
+            && self.tex_height == height
+            && self.fbo != 0
+            && self.textures[0] != 0
+            && self.textures[1] != 0
+        {
+            return true;
+        }
+
+        // Clean up prior allocations and drain stale GL errors.
+        // SAFETY: Runs on the active GL render thread under `GlStateGuard`.
+        unsafe {
+            if self.textures[0] != 0 || self.textures[1] != 0 {
                 gl::DeleteTextures(2, self.textures.as_ptr());
+                self.textures = [0; 2];
             }
             if self.fbo != 0 {
                 gl::DeleteFramebuffers(1, &self.fbo);
+                self.fbo = 0;
             }
-        }
+            for _ in 0..32 {
+                if gl::GetError() == gl::NO_ERROR {
+                    break;
+                }
+            }
 
-        // Allocate two textures for ping-pong
-        unsafe {
             gl::GenTextures(2, self.textures.as_mut_ptr());
+            if self.textures[0] == 0 || self.textures[1] == 0 {
+                gl::DeleteTextures(2, self.textures.as_ptr());
+                self.textures = [0; 2];
+                return false;
+            }
+
             for &tex in &self.textures {
                 gl::BindTexture(gl::TEXTURE_2D, tex);
                 gl::TexImage2D(
@@ -109,28 +138,101 @@ impl GpuState {
                 );
                 gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
                 gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-                gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
-                gl::TexParameteri(gl::TEXTURE_2D, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
+                gl::TexParameteri(
+                    gl::TEXTURE_2D,
+                    gl::TEXTURE_WRAP_S,
+                    gl::CLAMP_TO_EDGE as i32,
+                );
+                gl::TexParameteri(
+                    gl::TEXTURE_2D,
+                    gl::TEXTURE_WRAP_T,
+                    gl::CLAMP_TO_EDGE as i32,
+                );
             }
             gl::BindTexture(gl::TEXTURE_2D, 0);
 
             gl::GenFramebuffers(1, &mut self.fbo);
+            if self.fbo == 0 || gl::GetError() != gl::NO_ERROR {
+                gl::DeleteTextures(2, self.textures.as_ptr());
+                if self.fbo != 0 {
+                    gl::DeleteFramebuffers(1, &self.fbo);
+                }
+                self.textures = [0; 2];
+                self.fbo = 0;
+                return false;
+            }
+
+            // Deterministically clear both ping-pong textures via FBO `glClear(0, 0, 0, 0)`
+            // (`GlStateGuard` has already disabled scissor and enabled full color writemask)
+            // so stale/sensitive GPU memory can never bleed onto the live stage output.
+            gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.fbo);
+            gl::ClearColor(0.0, 0.0, 0.0, 0.0);
+            for &tex in &self.textures {
+                gl::FramebufferTexture2D(
+                    gl::DRAW_FRAMEBUFFER,
+                    gl::COLOR_ATTACHMENT0,
+                    gl::TEXTURE_2D,
+                    tex,
+                    0,
+                );
+                if gl::CheckFramebufferStatus(gl::DRAW_FRAMEBUFFER) != gl::FRAMEBUFFER_COMPLETE {
+                    gl::FramebufferTexture2D(
+                        gl::DRAW_FRAMEBUFFER,
+                        gl::COLOR_ATTACHMENT0,
+                        gl::TEXTURE_2D,
+                        0,
+                        0,
+                    );
+                    gl::DeleteFramebuffers(1, &self.fbo);
+                    gl::DeleteTextures(2, self.textures.as_ptr());
+                    self.fbo = 0;
+                    self.textures = [0; 2];
+                    return false;
+                }
+                gl::Clear(gl::COLOR_BUFFER_BIT);
+            }
+            gl::FramebufferTexture2D(
+                gl::DRAW_FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                0,
+                0,
+            );
         }
 
         self.tex_width = width;
         self.tex_height = height;
         self.current = 0;
+        self.seeded = false;
+        true
     }
 
-    fn render(&mut self, input_tex: GLuint, rate: f32, uv_scale: [f32; 2], host_fbo: GLint, host_viewport: [GLint; 4]) {
+    fn render(
+        &mut self,
+        input_tex: GLuint,
+        rate: f32,
+        uv_scale: [f32; 2],
+        host_fbo: GLuint,
+        host_viewport: [GLint; 4],
+    ) {
         let prev_tex = self.textures[self.current];
         let write_tex = self.textures[1 - self.current];
 
-        // Pass 1: render slew result into write_tex
+        // Seed directly to the first live input frame (`effective_rate = 1.0`) after alloc/resize.
+        let effective_rate = if self.seeded {
+            let r2 = rate * rate;
+            r2 * r2
+        } else {
+            self.seeded = true;
+            1.0
+        };
+
+        // Pass 1: render slew result into `write_tex`.
+        // SAFETY: Runs on the active GL render thread; `GlStateGuard` restores all state on return.
         unsafe {
-            gl::BindFramebuffer(gl::FRAMEBUFFER, self.fbo);
+            gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, self.fbo);
             gl::FramebufferTexture2D(
-                gl::FRAMEBUFFER,
+                gl::DRAW_FRAMEBUFFER,
                 gl::COLOR_ATTACHMENT0,
                 gl::TEXTURE_2D,
                 write_tex,
@@ -138,7 +240,7 @@ impl GpuState {
             );
             gl::Viewport(0, 0, self.tex_width as i32, self.tex_height as i32);
 
-            gl::UseProgram(self.program);
+            self.program.use_program();
 
             gl::ActiveTexture(gl::TEXTURE0);
             gl::BindTexture(gl::TEXTURE_2D, input_tex);
@@ -148,117 +250,116 @@ impl GpuState {
             gl::BindTexture(gl::TEXTURE_2D, prev_tex);
             gl::Uniform1i(self.loc_previous, 1);
 
-            // x⁴ curve: ~0.4 on knob → 0.03 rate, sweet spot gets most travel
-            let r2 = rate * rate;
-            gl::Uniform1f(self.loc_rate, r2 * r2);
+            gl::Uniform1f(self.loc_rate, effective_rate);
             gl::Uniform2f(self.loc_uv_scale, uv_scale[0], uv_scale[1]);
-
-            gl::BindVertexArray(self.vao);
-            gl::DrawArrays(gl::TRIANGLE_STRIP, 0, 4);
-            gl::BindVertexArray(0);
         }
 
-        // Pass 2: blit write_tex to host FBO
+        self.quad.draw();
+
+        // Pass 2: blit `write_tex` to host FBO (`GlStateGuard` restores READ/DRAW FBOs & viewport).
+        // SAFETY: Both `self.fbo` (`READ_FRAMEBUFFER`) and `host_fbo` (`DRAW_FRAMEBUFFER`) are valid.
         unsafe {
             gl::BindFramebuffer(gl::READ_FRAMEBUFFER, self.fbo);
-            gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, host_fbo as GLuint);
+            gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, host_fbo);
             gl::BlitFramebuffer(
-                0, 0, self.tex_width as i32, self.tex_height as i32,
-                host_viewport[0], host_viewport[1],
-                host_viewport[0] + host_viewport[2],
-                host_viewport[1] + host_viewport[3],
+                0,
+                0,
+                self.tex_width as i32,
+                self.tex_height as i32,
+                host_viewport[0],
+                host_viewport[1],
+                host_viewport[0].saturating_add(host_viewport[2]),
+                host_viewport[1].saturating_add(host_viewport[3]),
                 gl::COLOR_BUFFER_BIT,
                 gl::LINEAR,
             );
-        }
-
-        // Swap ping-pong
-        self.current = 1 - self.current;
-
-        // Clean up
-        unsafe {
+            gl::FramebufferTexture2D(
+                gl::READ_FRAMEBUFFER,
+                gl::COLOR_ATTACHMENT0,
+                gl::TEXTURE_2D,
+                0,
+                0,
+            );
             gl::ActiveTexture(gl::TEXTURE1);
             gl::BindTexture(gl::TEXTURE_2D, 0);
             gl::ActiveTexture(gl::TEXTURE0);
             gl::BindTexture(gl::TEXTURE_2D, 0);
-            gl::UseProgram(0);
         }
+        self.program.unuse();
+
+        self.current = 1 - self.current;
     }
 }
 
 impl Drop for GpuState {
     fn drop(&mut self) {
-        unsafe {
-            if self.textures[0] != 0 {
-                gl::DeleteTextures(2, self.textures.as_ptr());
+        if has_current_gl_context() {
+            // SAFETY: Verified an OpenGL context is current on this thread before issuing deletes.
+            unsafe {
+                if self.textures[0] != 0 || self.textures[1] != 0 {
+                    gl::DeleteTextures(2, self.textures.as_ptr());
+                }
+                if self.fbo != 0 {
+                    gl::DeleteFramebuffers(1, &self.fbo);
+                }
             }
-            if self.fbo != 0 {
-                gl::DeleteFramebuffers(1, &self.fbo);
-            }
-            if self.program != 0 {
-                gl::DeleteProgram(self.program);
-            }
-            gl::DeleteBuffers(1, &self.vbo);
-            gl::DeleteVertexArrays(1, &self.vao);
         }
     }
 }
 
 impl SimpleFFGLInstance for SlewLimiter {
     fn new(_inst_data: &FFGLData) -> Self {
-        gl_loader::init_gl();
-        gl::load_with(|s| gl_loader::get_proc_address(s).cast());
-
         Self {
             rate: 0.1,
             gpu: None,
+            shader_failed: false,
         }
     }
 
     fn draw(&mut self, _data: &FFGLData, frame_data: GLInput) {
-        if self.gpu.is_none() {
-            self.gpu = Some(GpuState::new());
-        }
-
-        let input_tex = if !frame_data.textures.is_empty() {
-            frame_data.textures[0].Handle as GLuint
-        } else {
+        let Some(tex_in) = extract_valid_input_texture(&frame_data) else {
             return;
         };
+        if !ensure_gl_loaded() {
+            return;
+        }
 
-        let (width, height, hw_width, hw_height) = (
-            frame_data.textures[0].Width,
-            frame_data.textures[0].Height,
-            frame_data.textures[0].HardwareWidth,
-            frame_data.textures[0].HardwareHeight,
+        let guard = GlStateGuard::save_and_prepare();
+
+        if self.gpu.is_none() && !self.shader_failed {
+            match GpuState::try_new() {
+                Ok(g) => {
+                    self.gpu = Some(g);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "slew-limiter shader init failed, latching passthrough: {err}"
+                    );
+                    self.shader_failed = true;
+                }
+            }
+        }
+
+        if let Some(gpu) = self.gpu.as_mut() {
+            if gpu.ensure_textures(tex_in.width, tex_in.height) {
+                gpu.render(
+                    tex_in.handle,
+                    self.rate,
+                    tex_in.uv_scale,
+                    guard.host_draw_fbo(),
+                    guard.host_viewport(),
+                );
+                return;
+            }
+        }
+
+        passthrough_blit(
+            tex_in.handle,
+            tex_in.width,
+            tex_in.height,
+            guard.host_draw_fbo(),
+            guard.host_viewport(),
         );
-
-        let mut host_fbo: GLint = 0;
-        let mut host_viewport: [GLint; 4] = [0; 4];
-        let scissor_was_on;
-        let blend_was_on;
-        unsafe {
-            gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut host_fbo);
-            gl::GetIntegerv(gl::VIEWPORT, host_viewport.as_mut_ptr());
-            scissor_was_on = gl::IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
-            blend_was_on = gl::IsEnabled(gl::BLEND) == gl::TRUE;
-            gl::Disable(gl::SCISSOR_TEST);
-            gl::Disable(gl::BLEND);
-        }
-
-        let uv_scale = [
-            width as f32 / hw_width as f32,
-            height as f32 / hw_height as f32,
-        ];
-
-        let gpu = self.gpu.as_mut().unwrap();
-        gpu.ensure_textures(width, height);
-        gpu.render(input_tex, self.rate, uv_scale, host_fbo, host_viewport);
-
-        unsafe {
-            if scissor_was_on { gl::Enable(gl::SCISSOR_TEST); }
-            if blend_was_on { gl::Enable(gl::BLEND); }
-        }
     }
 
     fn num_params() -> usize {
@@ -266,7 +367,10 @@ impl SimpleFFGLInstance for SlewLimiter {
     }
 
     fn param_info(index: usize) -> &'static dyn ParamInfo {
-        &PARAM_INFOS[index]
+        PARAM_INFOS
+            .get(index)
+            .map(|p| p as &dyn ParamInfo)
+            .unwrap_or(&FALLBACK_PARAM_INFO)
     }
 
     fn get_param(&self, index: usize) -> f32 {
@@ -277,9 +381,11 @@ impl SimpleFFGLInstance for SlewLimiter {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
-        match index {
-            0 => self.rate = value.clamp(0.0, 1.0),
-            _ => {}
+        if !value.is_finite() {
+            return;
+        }
+        if index == 0 {
+            self.rate = value.clamp(0.0, 1.0);
         }
     }
 
@@ -294,103 +400,28 @@ impl SimpleFFGLInstance for SlewLimiter {
     }
 }
 
-unsafe fn compile_shader(src: &str, ty: GLenum) -> GLuint {
-    let shader = gl::CreateShader(ty);
-    let c_str = CString::new(src.as_bytes()).unwrap();
-    gl::ShaderSource(shader, 1, &c_str.as_ptr(), ptr::null());
-    gl::CompileShader(shader);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ffgl_core::ffi::ffgl2::FFGLViewportStruct;
 
-    let mut status = gl::FALSE as GLint;
-    gl::GetShaderiv(shader, gl::COMPILE_STATUS, &mut status);
-    if status != (gl::TRUE as GLint) {
-        let mut len = 0;
-        gl::GetShaderiv(shader, gl::INFO_LOG_LENGTH, &mut len);
-        let mut buf = vec![0u8; len as usize];
-        gl::GetShaderInfoLog(shader, len, ptr::null_mut(), buf.as_mut_ptr() as *mut GLchar);
-        panic!("Shader compile error: {}", String::from_utf8_lossy(&buf));
+    #[test]
+    fn params_bounds_nan_rejection_and_drop_safety() {
+        let vp = FFGLViewportStruct {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let mut s = SlewLimiter::new(&FFGLData::new(&vp));
+        assert_eq!(SlewLimiter::param_info(99).name(), c"");
+        assert_eq!(s.get_param(99), 0.0);
+
+        s.set_param(0, f32::NAN);
+        assert!((s.get_param(0) - 0.1).abs() < 1e-6);
+
+        s.set_param(0, 5.0);
+        assert_eq!(s.get_param(0), 1.0);
+        s.set_param(99, 0.5);
     }
-    shader
-}
-
-unsafe fn link_program(vs: GLuint, fs: GLuint) -> GLuint {
-    let program = gl::CreateProgram();
-    gl::AttachShader(program, vs);
-    gl::AttachShader(program, fs);
-
-    let pos_name = CString::new("position").unwrap();
-    let uv_name = CString::new("texcoord").unwrap();
-    gl::BindAttribLocation(program, 0, pos_name.as_ptr());
-    gl::BindAttribLocation(program, 1, uv_name.as_ptr());
-
-    gl::LinkProgram(program);
-
-    let mut status = gl::FALSE as GLint;
-    gl::GetProgramiv(program, gl::LINK_STATUS, &mut status);
-    if status != (gl::TRUE as GLint) {
-        let mut len = 0;
-        gl::GetProgramiv(program, gl::INFO_LOG_LENGTH, &mut len);
-        let mut buf = vec![0u8; len as usize];
-        gl::GetProgramInfoLog(program, len, ptr::null_mut(), buf.as_mut_ptr() as *mut GLchar);
-        panic!("Program link error: {}", String::from_utf8_lossy(&buf));
-    }
-    program
-}
-
-fn uniform_loc(program: GLuint, name: &str) -> GLint {
-    let c_name = CString::new(name).unwrap();
-    unsafe { gl::GetUniformLocation(program, c_name.as_ptr()) }
-}
-
-fn create_quad(program: GLuint) -> (GLuint, GLuint) {
-    #[rustfmt::skip]
-    static QUAD: [f32; 16] = [
-        -1.0, -1.0,   0.0, 0.0,
-         1.0, -1.0,   1.0, 0.0,
-        -1.0,  1.0,   0.0, 1.0,
-         1.0,  1.0,   1.0, 1.0,
-    ];
-
-    let mut vao: GLuint = 0;
-    let mut vbo: GLuint = 0;
-
-    unsafe {
-        gl::GenVertexArrays(1, &mut vao);
-        gl::GenBuffers(1, &mut vbo);
-        gl::BindVertexArray(vao);
-        gl::BindBuffer(gl::ARRAY_BUFFER, vbo);
-        gl::BufferData(
-            gl::ARRAY_BUFFER,
-            (QUAD.len() * std::mem::size_of::<f32>()) as isize,
-            QUAD.as_ptr().cast(),
-            gl::STATIC_DRAW,
-        );
-
-        let pos_name = CString::new("position").unwrap();
-        let pos_attr = gl::GetAttribLocation(program, pos_name.as_ptr());
-        if pos_attr >= 0 {
-            gl::EnableVertexAttribArray(pos_attr as GLuint);
-            gl::VertexAttribPointer(
-                pos_attr as GLuint,
-                2, gl::FLOAT, gl::FALSE as GLboolean,
-                (4 * std::mem::size_of::<f32>()) as i32,
-                ptr::null(),
-            );
-        }
-
-        let uv_name = CString::new("texcoord").unwrap();
-        let uv_attr = gl::GetAttribLocation(program, uv_name.as_ptr());
-        if uv_attr >= 0 {
-            gl::EnableVertexAttribArray(uv_attr as GLuint);
-            gl::VertexAttribPointer(
-                uv_attr as GLuint,
-                2, gl::FLOAT, gl::FALSE as GLboolean,
-                (4 * std::mem::size_of::<f32>()) as i32,
-                (2 * std::mem::size_of::<f32>()) as *const _,
-            );
-        }
-
-        gl::BindVertexArray(0);
-    }
-
-    (vao, vbo)
 }

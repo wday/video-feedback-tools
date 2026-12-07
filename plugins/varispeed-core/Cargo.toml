@@ -2,6 +2,8 @@
 name = "varispeed-core"
 version = "0.1.0"
 edition = "2021"
+license = "CC0-1.0"
+publish = false
 
 # cdylib so the Varispeed Read + Write DLLs can runtime-load ONE copy (shared
 # static tape). Output artifact: varispeed_core.{dll,dylib}; must sit beside the

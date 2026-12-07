@@ -2,6 +2,8 @@
 name = "pluglib"
 version = "0.1.0"
 edition = "2021"
+license = "CC0-1.0"
+publish = false
 
 # rlib: statically linked INTO each plugin cdylib. Two consequences relied on:
 #  1. The `gl` crate's fn-pointer statics are duplicated per plugin DLL, so each
@@ -12,4 +14,7 @@ edition = "2021"
 name = "pluglib"
 
 [dependencies]
+ffgl-core = { workspace = true }
 gl = { workspace = true }
+gl_loader = { workspace = true }
+tracing = { workspace = true }

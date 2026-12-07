@@ -1,96 +1,53 @@
 //! varispeed-core — the shared GPU ring buffers + write-cursor barriers for the
 //! Varispeed atom, behind a C ABI. **Two channels** (VS-CHANNELS), **full-ring**
-//! topology, **full-res RGBA16F** storage (VS-STORAGE).
-//!
-//! Fully separate from `delay-core`: the shipped delay (`dc_*`) is never touched
-//! (VS-ISOLATION). Like delay-core, it is one owner across the two plugin DLLs
-//! (Varispeed Read + Write), which runtime-load it from their own directory so
-//! both bind ONE copy → one `static REGISTRY` and one lock. GL *objects* (the
-//! texture name) are shared via Resolume's shared GL context; only scalars cross
-//! the ABI.
-//!
-//! Every entry point takes a `channel` selecting one of `NUM_CHANNELS` independent
-//! tapes, so a Read/Write pair on channel 0 and another on channel 1 are two
-//! separate feedback networks. Channels allocate lazily on their first recording
-//! Write, so an unused channel costs no VRAM. An out-of-range channel is a no-op
-//! returning a zero value — never a panic across the C ABI.
-//!
-//! **Freeze for free.** The Write advances the write cursor `record_index` (and
-//! records a frame) via [`vc_write_tick`] ONLY while recording. Freezing (the
-//! Write's Send=0) just stops calling it, so the cursor — and therefore the loop
-//! window the Read plays — parks in place with no separate freeze-state to
-//! coordinate. The Read never advances the cursor; it floats its own fractional
-//! read position (varispeed-dsp) over the ring and reads `record_index` only to
-//! anchor its window.
+//! topology, **full-res RGBA16F** storage (VS-STORAGE) with per-channel VRAM capping.
 
 use gl::types::*;
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+
+/// Exact C ABI version exported by `vc_abi_version`. `pluglib` requires an exact match
+/// before binding symbols so mismatched plugin/core builds fail closed to passthrough.
+pub const VC_ABI_VERSION: u32 = 2;
 
 /// Ring depth (layers of the 2D texture array), `MAX_LOOP_FRAMES + 1` (VS-CAPACITY).
-/// 61 layers = a 60-frame (1.0 s @60 fps) max loop plus the stitch slot: at the
-/// deepest tap the Read is on layer `R - 59` while the Write is about to fill
-/// `R + 1`, 60 apart, so they never alias.
-///
-/// Varispeed is the **short-loop fractal box** — the smoother dynamics of short
-/// loops are what make fractal and Euler-soup feedback work; long single-channel
-/// delay is `DlyT`/`DlyW`'s job. Dropping Reverse (which needed `2 * MAX_LOOP_FRAMES`
-/// to hold two blocks) plus the 1 s cap is what pays for a second channel at
-/// full-res RGBA16F: **965 MiB per channel at 1080p, 1.88 GiB for both**, against
-/// ~3.98 GB for the old single 240-layer tape.
+/// 61 layers = 60-frame (1.0 s @60 fps) max loop plus stitch slot (~965 MiB/channel at 1080p).
 const BUFFER_DEPTH: u32 = 61;
 
-/// Independent tapes. Two Read/Write pairs on different channels are two separate
-/// feedback networks, each with its own in-loop FX stack. `REGISTRY`'s initializer
-/// must be written out in lockstep (a const array of non-Copy types can't use
-/// `[x; N]`), as in delay-core.
+/// Independent tapes.
 const NUM_CHANNELS: usize = 2;
 
-/// The GPU ring buffer. Allocated lazily by the first recording Write. Stored at
-/// whatever (Write-scaled, now full-res) dimensions it is given.
+/// Per-channel VRAM ceiling (1.5 GiB). Keeps 1080p (965 MiB) at 100% native resolution
+/// while automatically downscaling 4K/8K tapes proportionally so multi-channel sets
+/// cannot exhaust GPU memory.
+pub const MAX_CHANNEL_VRAM_BYTES: u64 = 1536 * 1024 * 1024;
+
+/// Bytes per RGBA16F texel (4 channels × 2 bytes).
+const BYTES_PER_TEXEL: u128 = 8;
+
+/// Frames to wait before retrying `alloc_buffer` at the same dimensions after a GL OOM.
+const ALLOC_RETRY_BACKOFF_FRAMES: u32 = 120;
+
 struct Buffer {
     texture_array: GLuint,
     width: u32,
     height: u32,
 }
 
-/// One channel's tape. `record_index` (the write cursor), the frame-barrier de-dup
-/// state, and the refcount live here so they survive reallocation and exist before
-/// any buffer does (a Read may acquire before any Write has allocated).
 struct Tape {
     buffer: Option<Buffer>,
     refcount: u32,
-    /// Write cursor: advances exactly once per host frame **while recording**
-    /// (see [`vc_write_tick`]). Write slot = `record_index mod BUFFER_DEPTH`.
-    /// Frozen (Write not ticking) ⇒ static ⇒ the loop window parks. Wraps at u64
-    /// (≈10^10 yr @60 fps — never in practice).
     record_index: u64,
-    /// Host frame id of the frame last recorded (barrier de-dup key).
     frame_id: u64,
     frame_active: bool,
-    /// Confine-mode handoff: the ring slot the Read's play head sits on, which the
-    /// Write records back into (in-place feedback within the loop window). Published
-    /// by the Read each frame (`vc_set_loop_slot`); the Write reads it with the same
-    /// `frame_id` (`vc_loop_slot`). `-1` / stale frame_id ⇒ free-ring mode.
     loop_slot: i64,
     loop_slot_frame: u64,
-    /// Confined window length last published, and the Read instance that published
-    /// it. The length is the region the Write records into, so a *change* leaves
-    /// stale content in the slots the new window no longer covers — the varispeed
-    /// analogue of delay-core's incoherent-tape reseed (VS-CONFINED-RESEED).
-    ///
-    /// Scoped to Confined on purpose. Loop Length is a per-Read param and N Free
-    /// Reads each own one (VS-MULTITAP); reseeding the shared tape because one tap
-    /// retimed would wipe the other taps. Only Confined's length defines what the
-    /// Write records, and only one Confined Read may share a channel, so only it
-    /// has the authority to reseed.
     loop_len: u32,
-    /// Owner of `loop_len`. Two Confined Reads on one channel already fight over
-    /// `loop_slot`; without this they would also ping-pong `loop_len` and reseed
-    /// the tape to black every frame.
     loop_owner: u64,
+    failed_dims: Option<(u32, u32)>,
+    alloc_backoff: u32,
 }
 
-const EMPTY: Tape = Tape {
+const EMPTY_TAPE: Tape = Tape {
     buffer: None,
     refcount: 0,
     record_index: 0,
@@ -100,23 +57,149 @@ const EMPTY: Tape = Tape {
     loop_slot_frame: 0,
     loop_len: 0,
     loop_owner: 0,
+    failed_dims: None,
+    alloc_backoff: 0,
 };
 
-static REGISTRY: Mutex<[Tape; NUM_CHANNELS]> = Mutex::new([EMPTY, EMPTY]);
+struct Registry {
+    tapes: [Tape; NUM_CHANNELS],
+    /// Texture names queued for deletion by `vc_release` (which may run off the GL thread)
+    /// and drained on the next GL-thread tick outside the registry mutex.
+    pending_delete: Vec<GLuint>,
+}
 
-/// Validate a channel index from across the C ABI. `None` ⇒ the caller no-ops.
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    tapes: [EMPTY_TAPE, EMPTY_TAPE],
+    pending_delete: Vec::new(),
+});
+
+fn lock_registry() -> MutexGuard<'static, Registry> {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn chan(channel: u32) -> Option<usize> {
     let i = channel as usize;
     (i < NUM_CHANNELS).then_some(i)
 }
 
-/// Load this DLL's own GL function pointers (per-DLL; idempotent).
-fn ensure_gl() {
-    static GL_INIT: Once = Once::new();
-    GL_INIT.call_once(|| {
+/// Pure dimension-capping math enforcing both `max_tex_size` (`GL_MAX_TEXTURE_SIZE`) and
+/// `max_vram_bytes` using checked `u128` arithmetic while preserving aspect ratio.
+pub fn cap_tape_dimensions(
+    req_w: u32,
+    req_h: u32,
+    depth: u32,
+    max_tex_size: u32,
+    max_vram_bytes: u64,
+) -> (u32, u32) {
+    if req_w == 0 || req_h == 0 || depth == 0 {
+        return (0, 0);
+    }
+
+    let max_dim = max_tex_size.max(1);
+    let mut w = req_w;
+    let mut h = req_h;
+
+    if w > max_dim || h > max_dim {
+        let longest = w.max(h) as f64;
+        let scale = (max_dim as f64) / longest;
+        w = ((w as f64 * scale).floor() as u32).clamp(1, max_dim);
+        h = ((h as f64 * scale).floor() as u32).clamp(1, max_dim);
+    }
+
+    let bytes_per_xy = (depth as u128).saturating_mul(BYTES_PER_TEXEL).max(1);
+    let max_pixels = (max_vram_bytes as u128) / bytes_per_xy;
+    if max_pixels == 0 {
+        return (1, 1);
+    }
+
+    let cur_pixels = (w as u128).saturating_mul(h as u128);
+    if cur_pixels > max_pixels {
+        let scale = ((max_pixels as f64) / (cur_pixels as f64)).sqrt();
+        w = ((w as f64 * scale).floor() as u32).clamp(1, max_dim);
+        h = ((h as f64 * scale).floor() as u32).clamp(1, max_dim);
+
+        while (w as u128).saturating_mul(h as u128) > max_pixels && (w > 1 || h > 1) {
+            if w >= h && w > 1 {
+                w -= 1;
+            } else if h > 1 {
+                h -= 1;
+            }
+        }
+    }
+
+    (w, h)
+}
+
+fn ensure_gl() -> bool {
+    static GL_READY: OnceLock<bool> = OnceLock::new();
+    if gl::GenTextures::is_loaded()
+        && gl::TexImage3D::is_loaded()
+        && gl::GenFramebuffers::is_loaded()
+        && gl::GetError::is_loaded()
+    {
+        return true;
+    }
+    *GL_READY.get_or_init(|| {
         gl_loader::init_gl();
         gl::load_with(|s| gl_loader::get_proc_address(s).cast());
-    });
+        gl::GenTextures::is_loaded()
+            && gl::DeleteTextures::is_loaded()
+            && gl::TexImage3D::is_loaded()
+            && gl::GenFramebuffers::is_loaded()
+            && gl::CheckFramebufferStatus::is_loaded()
+            && gl::FramebufferTextureLayer::is_loaded()
+            && gl::GetIntegerv::is_loaded()
+            && gl::GetError::is_loaded()
+    })
+}
+
+fn query_max_texture_size() -> u32 {
+    let mut max_tex: GLint = 0;
+    // SAFETY: Called only after `ensure_gl()` succeeds on the active GL render thread.
+    unsafe {
+        gl::GetIntegerv(gl::MAX_TEXTURE_SIZE, &mut max_tex);
+    }
+    if max_tex > 0 {
+        max_tex as u32
+    } else {
+        4096
+    }
+}
+
+fn drain_gl_errors() {
+    for _ in 0..32 {
+        // SAFETY: Called on the GL thread after `ensure_gl()`.
+        if unsafe { gl::GetError() } == gl::NO_ERROR {
+            break;
+        }
+    }
+}
+
+fn drain_pending_deletes() {
+    let mut pending = {
+        let mut reg = lock_registry();
+        std::mem::take(&mut reg.pending_delete)
+    };
+    if pending.is_empty() {
+        return;
+    }
+    if ensure_gl() {
+        // SAFETY: GL pointers are loaded on the active GL thread; `REGISTRY` mutex is NOT held.
+        unsafe {
+            gl::DeleteTextures(pending.len() as GLsizei, pending.as_ptr());
+        }
+    } else {
+        let mut reg = lock_registry();
+        reg.pending_delete.append(&mut pending);
+    }
+}
+
+/// Exported ABI version handshake (`pluglib` checks exact equality before binding).
+#[no_mangle]
+pub extern "C" fn vc_abi_version() -> u32 {
+    VC_ABI_VERSION
 }
 
 /// Max ring depth, so the Read/Write can clamp their loop-length UI to the buffer.
@@ -134,164 +217,271 @@ pub extern "C" fn vc_channels() -> u32 {
 /// Register a plugin instance's use of the tape. Balanced by [`vc_release`].
 #[no_mangle]
 pub extern "C" fn vc_acquire(channel: u32) {
-    let Some(i) = chan(channel) else { return };
-    REGISTRY.lock().unwrap()[i].refcount += 1;
+    let _ = std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return };
+        let mut reg = lock_registry();
+        reg.tapes[i].refcount = reg.tapes[i].refcount.saturating_add(1);
+    });
 }
 
-/// Unregister. When the last user releases, the buffer is dropped and the barrier
-/// reset. Does NO GL (may run off the GL thread) — the texture name leaks until
-/// process exit, matching delay-core / the shipped v2 delay.
+/// Unregister. When the last user releases, the buffer is queued for GL deletion
+/// on the next GL-thread tick and the barrier is reset.
 #[no_mangle]
 pub extern "C" fn vc_release(channel: u32) {
-    let Some(i) = chan(channel) else { return };
-    let mut reg = REGISTRY.lock().unwrap();
-    let t = &mut reg[i];
-    t.refcount = t.refcount.saturating_sub(1);
-    if t.refcount == 0 {
-        t.buffer = None; // leaks the GL texture name (see doc comment)
-        t.frame_active = false;
-        t.record_index = 0;
-        t.loop_len = 0;
-        t.loop_owner = 0;
-    }
+    let _ = std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return };
+        let mut reg = lock_registry();
+        let old_tex = {
+            let t = &mut reg.tapes[i];
+            t.refcount = t.refcount.saturating_sub(1);
+            if t.refcount == 0 {
+                t.frame_active = false;
+                t.record_index = 0;
+                t.loop_slot = -1;
+                t.loop_slot_frame = 0;
+                t.loop_len = 0;
+                t.loop_owner = 0;
+                t.failed_dims = None;
+                t.alloc_backoff = 0;
+                t.buffer.take().map(|b| b.texture_array).unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        if old_tex != 0 {
+            reg.pending_delete.push(old_tex);
+        }
+    });
 }
 
-/// Called by the Write once per host frame **while recording**. Sizes/reallocs the
-/// tape on a dimension change, advances `record_index` once per new `frame_id`
-/// (barrier de-dup — guards against a double draw in one host frame), and returns
-/// the new `record_index`. The Write records into `record_index mod vc_depth()`.
-///
-/// NOT called while frozen (Write Send=0), so the cursor parks and the Read's loop
-/// window stays put. `width`/`height` are the Write-scaled (full-res) tape dims.
+/// Called by the Write once per host frame **while recording** (on the GL thread).
 #[no_mangle]
 pub extern "C" fn vc_write_tick(channel: u32, width: u32, height: u32, frame_id: u64) -> u64 {
-    let Some(i) = chan(channel) else { return 0 };
-    ensure_gl();
-    let mut reg = REGISTRY.lock().unwrap();
-    let t = &mut reg[i];
-
-    if width != 0 && height != 0 {
-        let needs_alloc = match &t.buffer {
-            Some(b) => b.width != width || b.height != height,
-            None => true,
+    std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return 0 };
+        drain_pending_deletes();
+        let gl_ok = ensure_gl();
+        let max_tex_size = if gl_ok && width != 0 && height != 0 {
+            query_max_texture_size()
+        } else {
+            4096
         };
-        if needs_alloc {
-            if let Some(old) = t.buffer.take() {
-                unsafe {
-                    if old.texture_array != 0 {
-                        gl::DeleteTextures(1, &old.texture_array);
+
+        let mut old_realloc_tex: GLuint = 0;
+        let record_idx = {
+            let mut reg = lock_registry();
+            let t = &mut reg.tapes[i];
+
+            if width != 0 && height != 0 && gl_ok {
+                let (capped_w, capped_h) = cap_tape_dimensions(
+                    width,
+                    height,
+                    BUFFER_DEPTH,
+                    max_tex_size,
+                    MAX_CHANNEL_VRAM_BYTES,
+                );
+                let needs_alloc = match &t.buffer {
+                    Some(b) => b.width != capped_w || b.height != capped_h || b.texture_array == 0,
+                    None => true,
+                };
+                if needs_alloc {
+                    let backoff_active = if t.failed_dims == Some((capped_w, capped_h))
+                        && t.alloc_backoff > 0
+                    {
+                        t.alloc_backoff -= 1;
+                        true
+                    } else {
+                        false
+                    };
+
+                    if !backoff_active {
+                        if let Some(old) = t.buffer.take() {
+                            old_realloc_tex = old.texture_array;
+                        }
+                        let tex = alloc_buffer(capped_w, capped_h);
+                        if tex != 0 {
+                            let vram_mb = ((capped_w as u64)
+                                .saturating_mul(capped_h as u64)
+                                .saturating_mul(8)
+                                .saturating_mul(BUFFER_DEPTH as u64))
+                                / (1024 * 1024);
+                            tracing::info!(
+                                channel,
+                                req_width = width,
+                                req_height = height,
+                                width = capped_w,
+                                height = capped_h,
+                                depth = BUFFER_DEPTH,
+                                vram_mb,
+                                "varispeed tape allocated"
+                            );
+                            t.failed_dims = None;
+                            t.alloc_backoff = 0;
+                            t.buffer = Some(Buffer {
+                                texture_array: tex,
+                                width: capped_w,
+                                height: capped_h,
+                            });
+                        } else {
+                            t.failed_dims = Some((capped_w, capped_h));
+                            t.alloc_backoff = ALLOC_RETRY_BACKOFF_FRAMES;
+                        }
                     }
                 }
             }
-            let tex = alloc_buffer(width, height);
-            // RGBA16F = 8 bytes/texel; width/height are the full-res tape dims.
-            let vram_mb = (width as u64 * height as u64 * 8 * BUFFER_DEPTH as u64) / (1024 * 1024);
-            tracing::info!(channel, width, height, depth = BUFFER_DEPTH, vram_mb, "varispeed tape allocated");
-            t.buffer = Some(Buffer { texture_array: tex, width, height });
-        }
-    }
 
-    let first_of_frame = !t.frame_active || t.frame_id != frame_id;
-    if first_of_frame {
-        t.record_index = t.record_index.wrapping_add(1);
-        t.frame_id = frame_id;
-        t.frame_active = true;
-    }
-    t.record_index
+            let first_of_frame = !t.frame_active || t.frame_id != frame_id;
+            if first_of_frame {
+                t.record_index = t.record_index.wrapping_add(1);
+                t.frame_id = frame_id;
+                t.frame_active = true;
+            }
+            t.record_index
+        };
+
+        if old_realloc_tex != 0 && gl_ok {
+            // SAFETY: Deleted outside `REGISTRY` lock on the active GL thread.
+            unsafe {
+                gl::DeleteTextures(1, &old_realloc_tex);
+            }
+        }
+
+        record_idx
+    })
+    .unwrap_or(0)
 }
 
 /// Current write cursor. The Read anchors its loop window off this (no advance).
 #[no_mangle]
 pub extern "C" fn vc_record_index(channel: u32) -> u64 {
-    let Some(i) = chan(channel) else { return 0 };
-    REGISTRY.lock().unwrap()[i].record_index
+    std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return 0 };
+        lock_registry().tapes[i].record_index
+    })
+    .unwrap_or(0)
 }
 
-/// Confine mode: the Read publishes the ring slot its play head sits on, tagged
-/// with its channel and
-/// the current `frame_id`. The Write reads it back with [`vc_loop_slot`] and
-/// records there, closing the feedback loop in place within the window.
-///
-/// One slot per channel, so a channel supports at most ONE Confined Read; several
-/// would overwrite each other's handoff. Multi-tap is Free-only (VS-MULTITAP).
-///
-/// `len` is the window the Read is looping over and `owner` identifies the Read.
-/// When the owning Read changes its window, the tape is reseeded to black
-/// (VS-CONFINED-RESEED): the slots the old, longer window covered still hold
-/// content the new window never rewrites, which is what resurrects old footage.
-/// Mirrors delay-core's loop-length reseed, but scoped to Confined — see
-/// [`Tape::loop_len`].
-///
-/// **GL thread only.** The reseed issues GL calls, so this must be called from a
-/// plugin's render, as varispeed-read does. Unlike [`vc_release`], it is not safe
-/// to call from teardown.
+/// Confine mode: the Read publishes the ring slot its play head sits on (GL thread only).
 #[no_mangle]
 pub extern "C" fn vc_set_loop_slot(channel: u32, owner: u64, slot: u32, len: u32, frame_id: u64) {
-    let Some(i) = chan(channel) else { return };
-    let mut reg = REGISTRY.lock().unwrap();
-    let t = &mut reg[i];
-    t.loop_slot = slot as i64;
-    t.loop_slot_frame = frame_id;
+    let _ = std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return };
+        drain_pending_deletes();
 
-    // Only the established owner may reseed. A second Confined Read taking over the
-    // handoff adopts the window silently rather than wiping the tape every frame.
-    let owned = t.loop_owner == 0 || t.loop_owner == owner;
-    if owned && len != t.loop_len {
-        if t.loop_len != 0 {
-            if let Some(buf) = t.buffer.as_ref() {
-                ensure_gl();
-                unsafe { clear_texture_array(buf.texture_array) };
-                tracing::info!(channel, loop_len = len, "confined window changed → tape reseeded to black");
+        let mut reg = lock_registry();
+        let t = &mut reg.tapes[i];
+        t.loop_slot = slot as i64;
+        t.loop_slot_frame = frame_id;
+
+        let owned = t.loop_owner == 0 || t.loop_owner == owner;
+        if owned && len != t.loop_len {
+            if t.loop_len != 0 {
+                if let Some(buf) = t.buffer.as_ref() {
+                    if buf.texture_array != 0 && ensure_gl() {
+                        // SAFETY: `ensure_gl()` succeeded on the GL thread and `buf.texture_array != 0`.
+                        unsafe {
+                            let _ = clear_texture_array(buf.texture_array);
+                        }
+                        tracing::info!(
+                            channel,
+                            loop_len = len,
+                            "confined window changed -> tape reseeded to black"
+                        );
+                    }
+                }
             }
+            t.loop_len = len;
         }
-        t.loop_len = len;
-    }
-    t.loop_owner = owner;
+        t.loop_owner = owner;
+    });
 }
 
-/// The Confined window length published this frame, or `-1` if none. Frame-scoped,
-/// like [`vc_loop_slot`]. The Write needs it to know which slots the Confined loop
-/// owns, so its free-ring append can step around them (VS-CONFINED-SWEEP).
+/// The Confined window length published this frame, or `-1` if none.
 #[no_mangle]
 pub extern "C" fn vc_loop_len(channel: u32, frame_id: u64) -> i64 {
-    let Some(i) = chan(channel) else { return -1 };
-    let reg = REGISTRY.lock().unwrap();
-    if reg[i].loop_slot_frame == frame_id {
-        reg[i].loop_len as i64
-    } else {
-        -1
-    }
+    std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return -1 };
+        let reg = lock_registry();
+        if reg.tapes[i].loop_slot_frame == frame_id {
+            reg.tapes[i].loop_len as i64
+        } else {
+            -1
+        }
+    })
+    .unwrap_or(-1)
 }
 
-/// The Confine-mode write slot published by the Read this frame, or `-1` if none
-/// (free-ring mode / no Read upstream). Frame-scoped: a stale `frame_id` returns -1.
+/// The Confine-mode write slot published by the Read this frame, or `-1` if none.
 #[no_mangle]
 pub extern "C" fn vc_loop_slot(channel: u32, frame_id: u64) -> i64 {
-    let Some(i) = chan(channel) else { return -1 };
-    let reg = REGISTRY.lock().unwrap();
-    if reg[i].loop_slot_frame == frame_id {
-        reg[i].loop_slot
-    } else {
-        -1
-    }
+    std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return -1 };
+        let reg = lock_registry();
+        if reg.tapes[i].loop_slot_frame == frame_id {
+            reg.tapes[i].loop_slot
+        } else {
+            -1
+        }
+    })
+    .unwrap_or(-1)
 }
 
 /// Texture-array name for the ring buffer, or 0 if unallocated.
 #[no_mangle]
 pub extern "C" fn vc_tex(channel: u32) -> u32 {
-    let Some(i) = chan(channel) else { return 0 };
-    REGISTRY.lock().unwrap()[i].buffer.as_ref().map_or(0, |b| b.texture_array)
+    std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return 0 };
+        lock_registry().tapes[i]
+            .buffer
+            .as_ref()
+            .map_or(0, |b| b.texture_array)
+    })
+    .unwrap_or(0)
 }
 
-/// Allocate a cleared RGBA16F 2D texture array of `BUFFER_DEPTH` layers (VS-STORAGE),
-/// or 0 on GL error. Float removes banding; the Write stores at full resolution, so
-/// one channel's full-depth tape is ~965 MiB at 1080p. Mirrors delay-core's alloc.
-/// FBOs are NOT created
-/// here — the plugins own their FBOs; only the texture name crosses the ABI.
+/// Allocated width of `channel`'s ring-buffer texture array, or 0 if unallocated.
+#[no_mangle]
+pub extern "C" fn vc_tex_width(channel: u32) -> u32 {
+    std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return 0 };
+        lock_registry().tapes[i]
+            .buffer
+            .as_ref()
+            .map_or(0, |b| b.width)
+    })
+    .unwrap_or(0)
+}
+
+/// Allocated height of `channel`'s ring-buffer texture array, or 0 if unallocated.
+#[no_mangle]
+pub extern "C" fn vc_tex_height(channel: u32) -> u32 {
+    std::panic::catch_unwind(|| {
+        let Some(i) = chan(channel) else { return 0 };
+        lock_registry().tapes[i]
+            .buffer
+            .as_ref()
+            .map_or(0, |b| b.height)
+    })
+    .unwrap_or(0)
+}
+
 fn alloc_buffer(width: u32, height: u32) -> GLuint {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    drain_gl_errors();
+
+    // SAFETY: Invoked only on the active GL thread after `ensure_gl()` succeeds.
     unsafe {
+        let mut prev_array_tex: GLint = 0;
+        gl::GetIntegerv(gl::TEXTURE_BINDING_2D_ARRAY, &mut prev_array_tex);
+
         let mut tex: GLuint = 0;
         gl::GenTextures(1, &mut tex);
+        if tex == 0 {
+            return 0;
+        }
+
         gl::BindTexture(gl::TEXTURE_2D_ARRAY, tex);
         gl::TexImage3D(
             gl::TEXTURE_2D_ARRAY,
@@ -305,17 +495,45 @@ fn alloc_buffer(width: u32, height: u32) -> GLuint {
             gl::HALF_FLOAT,
             std::ptr::null(),
         );
+        let alloc_err = gl::GetError();
+        if alloc_err != gl::NO_ERROR {
+            gl::BindTexture(gl::TEXTURE_2D_ARRAY, prev_array_tex as GLuint);
+            gl::DeleteTextures(1, &tex);
+            tracing::error!(
+                gl_error = alloc_err,
+                width,
+                height,
+                depth = BUFFER_DEPTH,
+                "TexImage3D failed for varispeed-core tape"
+            );
+            return 0;
+        }
+
         gl::TexParameteri(gl::TEXTURE_2D_ARRAY, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
         gl::TexParameteri(gl::TEXTURE_2D_ARRAY, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-        gl::TexParameteri(gl::TEXTURE_2D_ARRAY, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
-        gl::TexParameteri(gl::TEXTURE_2D_ARRAY, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
-        gl::BindTexture(gl::TEXTURE_2D_ARRAY, 0);
+        gl::TexParameteri(
+            gl::TEXTURE_2D_ARRAY,
+            gl::TEXTURE_WRAP_S,
+            gl::CLAMP_TO_EDGE as i32,
+        );
+        gl::TexParameteri(
+            gl::TEXTURE_2D_ARRAY,
+            gl::TEXTURE_WRAP_T,
+            gl::CLAMP_TO_EDGE as i32,
+        );
+        gl::BindTexture(gl::TEXTURE_2D_ARRAY, prev_array_tex as GLuint);
 
-        clear_texture_array(tex); // TexImage3D(null) leaves layers undefined
-
-        let err = gl::GetError();
-        if err != gl::NO_ERROR {
-            tracing::error!(gl_error = err, width, height, depth = BUFFER_DEPTH, "varispeed tape allocation failed");
+        let cleared = clear_texture_array(tex);
+        let clear_err = gl::GetError();
+        if !cleared || clear_err != gl::NO_ERROR {
+            tracing::error!(
+                gl_error = clear_err,
+                cleared,
+                width,
+                height,
+                depth = BUFFER_DEPTH,
+                "varispeed tape clear/completeness failed"
+            );
             gl::DeleteTextures(1, &tex);
             return 0;
         }
@@ -323,36 +541,132 @@ fn alloc_buffer(width: u32, height: u32) -> GLuint {
     }
 }
 
-/// Clear every layer to transparent black, GPU-side (FBO + `glClear` per layer, no
-/// multi-GB CPU upload). Mirrors delay-core; saves/restores the host FBO binding,
-/// clear colour, and scissor enable (shared Resolume context).
+/// Clear every layer to transparent black, GPU-side.
+/// Saves/restores `DRAW_FRAMEBUFFER`, `COLOR_CLEAR_VALUE`, `COLOR_WRITEMASK`, and `SCISSOR_TEST`.
 ///
 /// # Safety
-/// A current GL context must exist and `tex` must be a `GL_TEXTURE_2D_ARRAY` with
-/// at least `BUFFER_DEPTH` layers.
-unsafe fn clear_texture_array(tex: GLuint) {
-    let mut prev_fbo: GLint = 0;
-    let mut prev_clear: [GLfloat; 4] = [0.0; 4];
-    gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut prev_fbo);
-    gl::GetFloatv(gl::COLOR_CLEAR_VALUE, prev_clear.as_mut_ptr());
-    let scissor_was_on = gl::IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
+/// A current GL context must exist and `tex` must be a non-zero `GL_TEXTURE_2D_ARRAY`
+/// with at least `BUFFER_DEPTH` layers.
+unsafe fn clear_texture_array(tex: GLuint) -> bool {
+    if tex == 0 {
+        return false;
+    }
 
-    let mut fbo: GLuint = 0;
-    gl::GenFramebuffers(1, &mut fbo);
-    gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
-    if scissor_was_on {
-        gl::Disable(gl::SCISSOR_TEST);
+    let mut prev_draw_fbo: GLint = 0;
+    let mut prev_clear: [GLfloat; 4] = [0.0; 4];
+    let mut prev_mask: [GLboolean; 4] = [gl::TRUE; 4];
+    // SAFETY: Caller guarantees an active GL context with loaded GL pointers.
+    unsafe {
+        gl::GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut prev_draw_fbo);
+        gl::GetFloatv(gl::COLOR_CLEAR_VALUE, prev_clear.as_mut_ptr());
+        gl::GetBooleanv(gl::COLOR_WRITEMASK, prev_mask.as_mut_ptr());
+        let scissor_was_on = gl::IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
+
+        let mut fbo: GLuint = 0;
+        gl::GenFramebuffers(1, &mut fbo);
+        if fbo == 0 {
+            return false;
+        }
+
+        gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo);
+        if scissor_was_on {
+            gl::Disable(gl::SCISSOR_TEST);
+        }
+        gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
+        gl::ClearColor(0.0, 0.0, 0.0, 0.0);
+
+        gl::FramebufferTextureLayer(
+            gl::DRAW_FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            tex,
+            0,
+            0,
+        );
+        let status = gl::CheckFramebufferStatus(gl::DRAW_FRAMEBUFFER);
+        let ok = if status == gl::FRAMEBUFFER_COMPLETE {
+            gl::Clear(gl::COLOR_BUFFER_BIT);
+            for layer in 1..BUFFER_DEPTH {
+                gl::FramebufferTextureLayer(
+                    gl::DRAW_FRAMEBUFFER,
+                    gl::COLOR_ATTACHMENT0,
+                    tex,
+                    0,
+                    layer as i32,
+                );
+                gl::Clear(gl::COLOR_BUFFER_BIT);
+            }
+            true
+        } else {
+            false
+        };
+
+        gl::FramebufferTextureLayer(gl::DRAW_FRAMEBUFFER, gl::COLOR_ATTACHMENT0, 0, 0, 0);
+        gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, prev_draw_fbo as GLuint);
+        gl::DeleteFramebuffers(1, &fbo);
+        if scissor_was_on {
+            gl::Enable(gl::SCISSOR_TEST);
+        }
+        gl::ColorMask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
+        gl::ClearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+        ok
     }
-    gl::ClearColor(0.0, 0.0, 0.0, 0.0);
-    for layer in 0..BUFFER_DEPTH {
-        gl::FramebufferTextureLayer(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, tex, 0, layer as i32);
-        gl::Clear(gl::COLOR_BUFFER_BIT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_version_depth_and_channels_are_stable() {
+        assert_eq!(vc_abi_version(), VC_ABI_VERSION);
+        assert_eq!(vc_depth(), 61);
+        assert_eq!(vc_channels(), 2);
     }
-    gl::FramebufferTextureLayer(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, 0, 0, 0);
-    gl::BindFramebuffer(gl::FRAMEBUFFER, prev_fbo as GLuint);
-    gl::DeleteFramebuffers(1, &fbo);
-    if scissor_was_on {
-        gl::Enable(gl::SCISSOR_TEST);
+
+    #[test]
+    fn cap_tape_dimensions_preserves_1080p_and_caps_4k() {
+        // 1080p at 61 layers = 965 MiB <= 1.5 GiB -> untouched.
+        let (w1080, h1080) =
+            cap_tape_dimensions(1920, 1080, BUFFER_DEPTH, 16384, MAX_CHANNEL_VRAM_BYTES);
+        assert_eq!((w1080, h1080), (1920, 1080));
+
+        // 4K at 61 layers = 3.77 GiB -> capped <= 1.5 GiB with aspect preserved.
+        let (w4k, h4k) =
+            cap_tape_dimensions(3840, 2160, BUFFER_DEPTH, 16384, MAX_CHANNEL_VRAM_BYTES);
+        let bytes_4k = (w4k as u128) * (h4k as u128) * 8 * (BUFFER_DEPTH as u128);
+        assert!(bytes_4k <= MAX_CHANNEL_VRAM_BYTES as u128);
+        assert!(w4k < 3840 && h4k < 2160);
     }
-    gl::ClearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+
+    #[test]
+    fn release_queues_deferred_delete_and_oob_is_safe() {
+        vc_acquire(99);
+        vc_release(99);
+        assert_eq!(vc_tex(99), 0);
+        assert_eq!(vc_tex_width(99), 0);
+        assert_eq!(vc_tex_height(99), 0);
+        assert_eq!(vc_record_index(99), 0);
+        assert_eq!(vc_loop_slot(99, 1), -1);
+        assert_eq!(vc_loop_len(99, 1), -1);
+
+        vc_acquire(1);
+        {
+            let mut reg = lock_registry();
+            reg.tapes[1].buffer = Some(Buffer {
+                texture_array: 7777,
+                width: 128,
+                height: 72,
+            });
+        }
+        assert_eq!(vc_tex(1), 7777);
+        assert_eq!(vc_tex_width(1), 128);
+        assert_eq!(vc_tex_height(1), 72);
+        vc_release(1);
+        assert_eq!(vc_tex(1), 0);
+        {
+            let mut reg = lock_registry();
+            assert!(reg.pending_delete.contains(&7777));
+            reg.pending_delete.retain(|&id| id != 7777);
+        }
+    }
 }

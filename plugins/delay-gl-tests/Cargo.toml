@@ -2,6 +2,7 @@
 name = "delay-gl-tests"
 version = "0.1.0"
 edition = "2021"
+license = "CC0-1.0"
 publish = false
 
 # Headless-GL integration harness for the v3 delay line. Runs the REAL delay-core

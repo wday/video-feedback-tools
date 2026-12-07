@@ -2,6 +2,8 @@
 name = "delay-dsp"
 version = "0.1.0"
 edition = "2021"
+license = "CC0-1.0"
+publish = false
 
 # Pure, host- and GPU-independent logic for the v3 delay line. NO ffgl-core, NO
 # gl — so it compiles and `cargo test`s natively on any platform (incl. Linux/CI),

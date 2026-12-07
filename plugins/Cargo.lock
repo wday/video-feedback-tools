@@ -80,7 +80,7 @@ version = "0.1.0"
 dependencies = [
  "ffgl-core",
  "gl",
- "gl_loader",
+ "pluglib",
  "tracing",
 ]
 
@@ -246,7 +246,7 @@ version = "0.1.0"
 dependencies = [
  "ffgl-core",
  "gl",
- "gl_loader",
+ "pluglib",
  "tracing",
 ]
 
@@ -390,7 +390,10 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 name = "pluglib"
 version = "0.1.0"
 dependencies = [
+ "ffgl-core",
  "gl",
+ "gl_loader",
+ "tracing",
 ]
 
 [[package]]
@@ -477,7 +480,8 @@ version = "0.1.0"
 dependencies = [
  "ffgl-core",
  "gl",
- "gl_loader",
+ "pluglib",
+ "tracing",
 ]
 
 [[package]]
@@ -574,7 +578,7 @@ version = "0.1.0"
 dependencies = [
  "ffgl-core",
  "gl",
- "gl_loader",
+ "pluglib",
  "tracing",
 ]
 

@@ -1,43 +1,36 @@
 //! delay-core — the shared GPU ring-buffer registry + frame barrier, behind a C ABI.
 //!
-//! Single owner across the two plugin DLLs (delay-write, delay-tap). They do NOT
-//! statically import this library; each runtime-loads it from its own directory
-//! (see `pluglib`), and the Windows/macOS/Linux loaders refcount a DLL by
-//! canonical path — so both plugins bind ONE loaded delay_core, hence one
-//! `static REGISTRY` and one lock. That single ownership is what makes the frame
-//! barrier deterministic: the monotonic per-channel `frame_index` advances
-//! exactly once per host frame no matter how many Tap/Write instances tick it
-//! (spec v0.2 absolute addressing).
-//!
-//! GL note: OpenGL *function pointers* are per-DLL, so this library runs its own
-//! `gl::load_with` (see `ensure_gl`). GL *objects* (texture names) are shared
-//! across the plugins because Resolume gives every FFGL effect the same GL
-//! context — so a texture allocated here is bound directly by the plugins.
-//! Only scalars cross the C ABI; no structs, no GL calls from the plugin side
-//! against core-owned state beyond binding the returned texture name.
+//! Single owner across the two plugin DLLs (delay-write, delay-tap). Each runtime-loads
+//! this library from its own directory (see `pluglib`), so both plugins bind ONE loaded
+//! `delay_core`, hence one `static REGISTRY` and one lock.
 
 use gl::types::*;
-use std::sync::{Mutex, Once};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use delay_dsp::Ring;
 
+/// Exact C ABI version exported by `dc_abi_version`. `pluglib` requires an exact match
+/// before binding symbols so mismatched plugin/core builds fail closed to passthrough.
+pub const DC_ABI_VERSION: u32 = 2;
+
 /// Ring-buffer depth (layers of the 2D texture array). Caps the maximum loop.
-///
-/// 120 layers = 2 s at 60 fps. That is well past the 1/16..1/4-note (and 2-3
-/// frame) loops this actually gets played at, and halving it from the old 240 is
-/// what pays for the tape going full-res (`WRITE-TAPE-SCALE` = 1.0): at 1080p
-/// RGBA16F that is ~2 GB/channel, ~4 GB with both channels live, on a 12 GB card.
-/// Subdivisions longer than ~1 bar now clamp here instead of at 240.
+/// 120 layers = 2 s at 60 fps (~1.85 GiB/channel at 1080p RGBA16F).
 const BUFFER_DEPTH: u32 = 120;
 
-/// Number of shared channels. NOTE: kept a constant, not baked into assumptions —
-/// raising it is a planned fast-follow. `REGISTRY`'s initializer below must be
-/// updated in lockstep (const arrays of non-Copy types can't use `[x; N]`).
+/// Number of shared channels.
 const NUM_CHANNELS: usize = 2;
 
-/// The GPU ring buffer for one channel. Allocated lazily by the first writer.
-/// v0.2: no stored write position — slots are addressed absolutely off the
-/// channel's monotonic `frame_index` (see `Channel`).
+/// Per-channel VRAM ceiling (2 GiB). Keeps 1080p (1.85 GiB) at 100% native resolution
+/// while automatically downscaling 1440p/4K/8K tapes proportionally so multi-channel sets
+/// cannot exhaust GPU memory or trigger Windows TDR resets.
+pub const MAX_CHANNEL_VRAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Bytes per RGBA16F texel (4 channels × 2 bytes).
+const BYTES_PER_TEXEL: u128 = 8;
+
+/// Frames to wait before retrying `alloc_buffer` at the same dimensions after a GL OOM.
+const ALLOC_RETRY_BACKOFF_FRAMES: u32 = 120;
+
 struct Buffer {
     texture_array: GLuint,
     loop_length: u32,
@@ -45,43 +38,142 @@ struct Buffer {
     height: u32,
 }
 
-/// Per-channel registry slot. `refcount`, the monotonic `frame_index`, and the
-/// frame-barrier state live here (not on `Buffer`) so they survive reallocation
-/// and exist before any buffer does — a Tap may `acquire` and tick a channel
-/// before any Write has allocated it.
 struct Channel {
     buffer: Option<Buffer>,
     refcount: u32,
-    /// Monotonic per-channel frame counter (spec v0.2). Advanced exactly once per
-    /// host frame by the barrier in `dc_frame_tick`. Both the write slot
-    /// (`frame_index % buf_size`) and read slot (`(frame_index − loop_length) %
-    /// buf_size`) derive from this single value, so they are independent of draw
-    /// order. Wraps at u64 (≈ 10^10 years at 60 fps — never in practice).
     frame_index: u64,
-    /// Host-provided frame id of the frame last ticked (barrier de-dup key).
     frame_id: u64,
     frame_active: bool,
+    failed_dims: Option<(u32, u32)>,
+    alloc_backoff: u32,
 }
 
-const EMPTY: Channel = Channel {
+const EMPTY_CHANNEL: Channel = Channel {
     buffer: None,
     refcount: 0,
     frame_index: 0,
     frame_id: 0,
     frame_active: false,
+    failed_dims: None,
+    alloc_backoff: 0,
 };
 
-// NUM_CHANNELS == 2. Extend this literal if NUM_CHANNELS changes.
-static REGISTRY: Mutex<[Channel; NUM_CHANNELS]> = Mutex::new([EMPTY, EMPTY]);
+struct Registry {
+    channels: [Channel; NUM_CHANNELS],
+    /// Texture names queued for deletion by `dc_release` (which may run off the GL thread)
+    /// and drained on the next GL-thread `dc_frame_tick` outside the registry mutex.
+    pending_delete: Vec<GLuint>,
+}
 
-/// Load this DLL's own GL function pointers. Idempotent; GL fn pointers are
-/// per-DLL so each of delay-core / delay-write / delay-tap does this once.
-fn ensure_gl() {
-    static GL_INIT: Once = Once::new();
-    GL_INIT.call_once(|| {
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    channels: [EMPTY_CHANNEL, EMPTY_CHANNEL],
+    pending_delete: Vec::new(),
+});
+
+fn lock_registry() -> MutexGuard<'static, Registry> {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Pure dimension-capping math enforcing both `max_tex_size` (`GL_MAX_TEXTURE_SIZE`) and
+/// `max_vram_bytes` using checked `u128` arithmetic while preserving aspect ratio.
+pub fn cap_tape_dimensions(
+    req_w: u32,
+    req_h: u32,
+    depth: u32,
+    max_tex_size: u32,
+    max_vram_bytes: u64,
+) -> (u32, u32) {
+    if req_w == 0 || req_h == 0 || depth == 0 {
+        return (0, 0);
+    }
+
+    let max_dim = max_tex_size.max(1);
+    let mut w = req_w;
+    let mut h = req_h;
+
+    if w > max_dim || h > max_dim {
+        let longest = w.max(h) as f64;
+        let scale = (max_dim as f64) / longest;
+        w = ((w as f64 * scale).floor() as u32).clamp(1, max_dim);
+        h = ((h as f64 * scale).floor() as u32).clamp(1, max_dim);
+    }
+
+    let bytes_per_xy = (depth as u128).saturating_mul(BYTES_PER_TEXEL).max(1);
+    let max_pixels = (max_vram_bytes as u128) / bytes_per_xy;
+    if max_pixels == 0 {
+        return (1, 1);
+    }
+
+    let cur_pixels = (w as u128).saturating_mul(h as u128);
+    if cur_pixels > max_pixels {
+        let scale = ((max_pixels as f64) / (cur_pixels as f64)).sqrt();
+        w = ((w as f64 * scale).floor() as u32).clamp(1, max_dim);
+        h = ((h as f64 * scale).floor() as u32).clamp(1, max_dim);
+
+        while (w as u128).saturating_mul(h as u128) > max_pixels && (w > 1 || h > 1) {
+            if w >= h && w > 1 {
+                w -= 1;
+            } else if h > 1 {
+                h -= 1;
+            }
+        }
+    }
+
+    (w, h)
+}
+
+/// Load this DLL's own GL function pointers once on the GL thread and verify required entry points.
+fn ensure_gl() -> bool {
+    static GL_READY: OnceLock<bool> = OnceLock::new();
+    if gl::GenTextures::is_loaded()
+        && gl::TexImage3D::is_loaded()
+        && gl::GenFramebuffers::is_loaded()
+        && gl::GetError::is_loaded()
+    {
+        return true;
+    }
+    *GL_READY.get_or_init(|| {
         gl_loader::init_gl();
         gl::load_with(|s| gl_loader::get_proc_address(s).cast());
-    });
+        gl::GenTextures::is_loaded()
+            && gl::DeleteTextures::is_loaded()
+            && gl::TexImage3D::is_loaded()
+            && gl::GenFramebuffers::is_loaded()
+            && gl::CheckFramebufferStatus::is_loaded()
+            && gl::FramebufferTextureLayer::is_loaded()
+            && gl::GetIntegerv::is_loaded()
+            && gl::GetError::is_loaded()
+    })
+}
+
+fn query_max_texture_size() -> u32 {
+    let mut max_tex: GLint = 0;
+    // SAFETY: Called only after `ensure_gl()` succeeds on the active GL render thread.
+    unsafe {
+        gl::GetIntegerv(gl::MAX_TEXTURE_SIZE, &mut max_tex);
+    }
+    if max_tex > 0 {
+        max_tex as u32
+    } else {
+        4096
+    }
+}
+
+fn drain_gl_errors() {
+    for _ in 0..32 {
+        // SAFETY: Called on the GL thread after `ensure_gl()`.
+        if unsafe { gl::GetError() } == gl::NO_ERROR {
+            break;
+        }
+    }
+}
+
+/// Exported ABI version handshake (`pluglib` checks exact equality before binding).
+#[no_mangle]
+pub extern "C" fn dc_abi_version() -> u32 {
+    DC_ABI_VERSION
 }
 
 /// Maximum ring depth, so plugins can clamp their loop-length UI to the buffer.
@@ -93,62 +185,44 @@ pub extern "C" fn dc_buffer_depth() -> u32 {
 /// Register an instance's use of a channel. Balanced by `dc_release`.
 #[no_mangle]
 pub extern "C" fn dc_acquire(channel: usize) {
-    if channel >= NUM_CHANNELS {
-        return;
-    }
-    let mut reg = REGISTRY.lock().unwrap();
-    reg[channel].refcount += 1;
+    let _ = std::panic::catch_unwind(|| {
+        if channel >= NUM_CHANNELS {
+            return;
+        }
+        let mut reg = lock_registry();
+        reg.channels[channel].refcount = reg.channels[channel].refcount.saturating_add(1);
+    });
 }
 
-/// Unregister an instance. When the last user of a channel releases it, the
-/// buffer slot is dropped and the barrier reset.
-///
-/// Deliberately does NO GL here: `dc_release` is reached from a plugin's Drop /
-/// param-change, which may run off the GL thread (context not current) — a GL
-/// delete there risks a teardown crash. So the texture name is leaked until
-/// Resolume exits (the same as the shipped v2 delay line, which never freed it).
-/// The only GL delete is in `dc_frame_tick`'s realloc path, which always
-/// runs inside `draw()` where the context is current. If per-channel VRAM churn
-/// ever matters, the fix is a delete queue drained from `draw()`.
+/// Unregister an instance. When the last user releases a channel, its texture array
+/// is queued in `pending_delete` to be freed on the next GL-thread tick.
 #[no_mangle]
 pub extern "C" fn dc_release(channel: usize) {
-    if channel >= NUM_CHANNELS {
-        return;
-    }
-    let mut reg = REGISTRY.lock().unwrap();
-    let ch = &mut reg[channel];
-    ch.refcount = ch.refcount.saturating_sub(1);
-    if ch.refcount == 0 {
-        ch.buffer = None; // leaks the GL texture name (see doc comment)
-        ch.frame_active = false;
-        ch.frame_index = 0; // fresh counter if the channel is re-acquired
-    }
+    let _ = std::panic::catch_unwind(|| {
+        if channel >= NUM_CHANNELS {
+            return;
+        }
+        let mut reg = lock_registry();
+        let old_tex = {
+            let ch = &mut reg.channels[channel];
+            ch.refcount = ch.refcount.saturating_sub(1);
+            if ch.refcount == 0 {
+                ch.frame_active = false;
+                ch.frame_index = 0;
+                ch.failed_dims = None;
+                ch.alloc_backoff = 0;
+                ch.buffer.take().map(|b| b.texture_array).unwrap_or(0)
+            } else {
+                0
+            }
+        };
+        if old_tex != 0 {
+            reg.pending_delete.push(old_tex);
+        }
+    });
 }
 
-/// Tick `channel` for the current host frame (spec v0.2). Called by BOTH plugins:
-/// a Write ticks with real `loop_length`/`width`/`height`; a Tap ticks with all
-/// three set to 0 (it never sizes or resizes the buffer, it only needs the
-/// frame_index to advance).
-///
-/// Two responsibilities, deliberately decoupled so draw order can't break either:
-///
-/// 1. **Buffer sizing** (only when `width`/`height` are non-zero — i.e. a Write):
-///    allocate, or reallocate on a size change, and latch `loop_length`. NOT
-///    gated on the barrier below, because a Tap may tick first and win the
-///    barrier; the Write must still be able to (re)allocate afterwards. Single
-///    writer per channel (`COMPOSE-SINGLE-WRITER`) means only one caller sets
-///    `loop_length` per frame, so this stays stable within a frame.
-///
-/// 2. **The frame barrier**: the first caller of a given `frame_id` advances the
-///    monotonic `frame_index` once and returns `1`; every later caller in the
-///    same `frame_id` leaves it untouched and returns `0`. `frame_id` is the
-///    host-provided per-frame identifier (FFGLData.host_time in ms), shared by
-///    every instance drawn in the same host frame. Advancing exactly once is what
-///    makes the write/read slots (computed by the plugins from `dc_frame_index` +
-///    `dc_buf_size`) order-independent.
-///
-/// Returns the first-of-frame flag. Read the counter with `dc_frame_index` and
-/// the texture with `dc_tex`.
+/// Tick `channel` for the current host frame (spec v0.2). Always runs on the GL thread.
 #[no_mangle]
 pub extern "C" fn dc_frame_tick(
     channel: usize,
@@ -157,125 +231,239 @@ pub extern "C" fn dc_frame_tick(
     height: u32,
     frame_id: u64,
 ) -> u32 {
-    if channel >= NUM_CHANNELS {
-        return 0;
-    }
+    std::panic::catch_unwind(|| {
+        if channel >= NUM_CHANNELS {
+            return 0;
+        }
 
-    // (1) Buffer sizing — a Write path (non-zero dims). A Tap passes zeros and
-    // skips this entirely, so it never allocates or disturbs the buffer.
-    let provides_buffer = width != 0 && height != 0;
-    if provides_buffer {
-        ensure_gl();
-    }
-    let mut reg = REGISTRY.lock().unwrap();
-    let ch = &mut reg[channel];
+        let provides_buffer = width != 0 && height != 0;
 
-    if provides_buffer {
-        let needs_alloc = match &ch.buffer {
-            Some(b) => b.width != width || b.height != height,
-            None => true,
+        // Drain any deferred texture deletions queued from `dc_release` off-thread.
+        let mut deferred_deletes: Vec<GLuint> = {
+            let mut reg = lock_registry();
+            std::mem::take(&mut reg.pending_delete)
         };
-        if needs_alloc {
-            if let Some(old) = ch.buffer.take() {
+
+        let gl_ok = if provides_buffer || !deferred_deletes.is_empty() {
+            ensure_gl()
+        } else {
+            false
+        };
+
+        if !deferred_deletes.is_empty() {
+            if gl_ok {
+                // SAFETY: `gl_ok` confirms GL symbols are loaded on the active GL render thread,
+                // and `REGISTRY` mutex is NOT held here so driver callbacks cannot deadlock.
                 unsafe {
-                    if old.texture_array != 0 {
-                        gl::DeleteTextures(1, &old.texture_array);
+                    gl::DeleteTextures(
+                        deferred_deletes.len() as GLsizei,
+                        deferred_deletes.as_ptr(),
+                    );
+                }
+            } else {
+                // Put back if GL could not be loaded yet so names aren't lost.
+                let mut reg = lock_registry();
+                reg.pending_delete.append(&mut deferred_deletes);
+            }
+        }
+
+        let max_tex_size = if provides_buffer && gl_ok {
+            query_max_texture_size()
+        } else {
+            4096
+        };
+
+        let mut old_realloc_tex: GLuint = 0;
+        let first_of_frame = {
+            let mut reg = lock_registry();
+            let ch = &mut reg.channels[channel];
+
+            if provides_buffer && gl_ok {
+                let (capped_w, capped_h) = cap_tape_dimensions(
+                    width,
+                    height,
+                    BUFFER_DEPTH,
+                    max_tex_size,
+                    MAX_CHANNEL_VRAM_BYTES,
+                );
+                let needs_alloc = match &ch.buffer {
+                    Some(b) => b.width != capped_w || b.height != capped_h || b.texture_array == 0,
+                    None => true,
+                };
+
+                if needs_alloc {
+                    let backoff_active = if ch.failed_dims == Some((capped_w, capped_h))
+                        && ch.alloc_backoff > 0
+                    {
+                        ch.alloc_backoff -= 1;
+                        true
+                    } else {
+                        false
+                    };
+
+                    if !backoff_active {
+                        if let Some(old) = ch.buffer.take() {
+                            old_realloc_tex = old.texture_array;
+                        }
+                        let tex = alloc_buffer(capped_w, capped_h);
+                        if tex != 0 {
+                            let vram_mb = ((capped_w as u64)
+                                .saturating_mul(capped_h as u64)
+                                .saturating_mul(8)
+                                .saturating_mul(BUFFER_DEPTH as u64))
+                                / (1024 * 1024);
+                            tracing::info!(
+                                channel,
+                                req_width = width,
+                                req_height = height,
+                                width = capped_w,
+                                height = capped_h,
+                                depth = BUFFER_DEPTH,
+                                vram_mb,
+                                "channel buffer allocated"
+                            );
+                            ch.failed_dims = None;
+                            ch.alloc_backoff = 0;
+                            ch.buffer = Some(Buffer {
+                                texture_array: tex,
+                                loop_length: Ring::new(loop_length, BUFFER_DEPTH - 1).loop_length,
+                                width: capped_w,
+                                height: capped_h,
+                            });
+                        } else {
+                            // Leave `ch.buffer = None` so retries occur after backoff.
+                            ch.failed_dims = Some((capped_w, capped_h));
+                            ch.alloc_backoff = ALLOC_RETRY_BACKOFF_FRAMES;
+                        }
+                    }
+                } else if let Some(buf) = ch.buffer.as_mut() {
+                    let new_len = Ring::new(loop_length, BUFFER_DEPTH - 1).loop_length;
+                    if new_len != buf.loop_length && buf.texture_array != 0 {
+                        // SAFETY: `gl_ok` is true and `buf.texture_array` is a valid non-zero array texture.
+                        unsafe {
+                            let _ = clear_texture_array(buf.texture_array);
+                        }
+                        buf.loop_length = new_len;
+                        tracing::info!(
+                            channel,
+                            loop_length = new_len,
+                            "loop length changed -> tape reseeded to black"
+                        );
                     }
                 }
             }
-            let tex = alloc_buffer(width, height);
-            // RGBA16F = 8 bytes/texel. width/height are the (Write-scaled) tape
-            // dims, so this reflects the real, reduced footprint.
-            let vram_mb = (width as u64 * height as u64 * 8 * BUFFER_DEPTH as u64) / (1024 * 1024);
-            tracing::info!(channel, width, height, depth = BUFFER_DEPTH, vram_mb, "channel buffer allocated");
-            ch.buffer = Some(Buffer {
-                texture_array: tex,
-                // Clamp identically to delay-dsp's Ring so buf_size is reconciled
-                // with the slot arithmetic the plugins run.
-                loop_length: Ring::new(loop_length, BUFFER_DEPTH - 1).loop_length,
-                width,
-                height,
-            });
-        } else if let Some(buf) = ch.buffer.as_mut() {
-            // Retune loop length without a realloc. Single writer per channel, so
-            // this is set at most once per frame → buf_size is stable per frame.
-            let new_len = Ring::new(loop_length, BUFFER_DEPTH - 1).loop_length;
-            if new_len != buf.loop_length {
-                // The loop length IS the ring modulus (buf_size = loop_length+1),
-                // so changing it re-maps every slot's frame_index → the whole tape
-                // is now temporally incoherent. Reseed it to black and let the read
-                // warm up from black over one lap (CORE-DEPTH), exactly like a
-                // fresh allocation. This is what stops a later *expansion* from
-                // resurrecting stale frames in slots the shorter loop never
-                // rewrote. Fires only on a real change (WRITE-TIME-LATCH holds
-                // loop_length steady frame-to-frame), not every frame.
-                unsafe { clear_texture_array(buf.texture_array) };
-                buf.loop_length = new_len;
-                tracing::info!(channel, loop_length = new_len, "loop length changed → tape reseeded to black");
+
+            let first = !ch.frame_active || ch.frame_id != frame_id;
+            if first {
+                ch.frame_index = ch.frame_index.wrapping_add(1);
+                ch.frame_id = frame_id;
+                ch.frame_active = true;
+            }
+            first
+        };
+
+        if old_realloc_tex != 0 && gl_ok {
+            // SAFETY: Deleted outside `REGISTRY` lock on the active GL thread.
+            unsafe {
+                gl::DeleteTextures(1, &old_realloc_tex);
             }
         }
-    }
 
-    // (2) Frame barrier — advance the monotonic counter once per host frame.
-    let first_of_frame = !ch.frame_active || ch.frame_id != frame_id;
-    if first_of_frame {
-        ch.frame_index = ch.frame_index.wrapping_add(1);
-        ch.frame_id = frame_id;
-        ch.frame_active = true;
-    }
-    first_of_frame as u32
+        u32::from(first_of_frame)
+    })
+    .unwrap_or(0)
 }
 
 /// Texture-array name for the channel's ring buffer, or 0 if unallocated.
 #[no_mangle]
 pub extern "C" fn dc_tex(channel: usize) -> u32 {
-    if channel >= NUM_CHANNELS {
-        return 0;
-    }
-    REGISTRY.lock().unwrap()[channel]
-        .buffer
-        .as_ref()
-        .map_or(0, |b| b.texture_array)
+    std::panic::catch_unwind(|| {
+        if channel >= NUM_CHANNELS {
+            return 0;
+        }
+        lock_registry().channels[channel]
+            .buffer
+            .as_ref()
+            .map_or(0, |b| b.texture_array)
+    })
+    .unwrap_or(0)
 }
 
-/// The channel's monotonic frame counter (spec v0.2). Plugins map it onto slots:
-/// write slot = `frame_index % dc_buf_size`, read slot = `(frame_index −
-/// loop_length) % dc_buf_size`. Advanced once per host frame by `dc_frame_tick`;
-/// 0 before the first tick. Unlike the old `dc_write_pos`, this is stable for the
-/// whole frame regardless of draw order.
+/// Allocated width of `channel`'s ring-buffer texture array, or 0 if unallocated.
+#[no_mangle]
+pub extern "C" fn dc_tex_width(channel: usize) -> u32 {
+    std::panic::catch_unwind(|| {
+        if channel >= NUM_CHANNELS {
+            return 0;
+        }
+        lock_registry().channels[channel]
+            .buffer
+            .as_ref()
+            .map_or(0, |b| b.width)
+    })
+    .unwrap_or(0)
+}
+
+/// Allocated height of `channel`'s ring-buffer texture array, or 0 if unallocated.
+#[no_mangle]
+pub extern "C" fn dc_tex_height(channel: usize) -> u32 {
+    std::panic::catch_unwind(|| {
+        if channel >= NUM_CHANNELS {
+            return 0;
+        }
+        lock_registry().channels[channel]
+            .buffer
+            .as_ref()
+            .map_or(0, |b| b.height)
+    })
+    .unwrap_or(0)
+}
+
+/// The channel's monotonic frame counter (spec v0.2).
 #[no_mangle]
 pub extern "C" fn dc_frame_index(channel: usize) -> u64 {
-    if channel >= NUM_CHANNELS {
-        return 0;
-    }
-    REGISTRY.lock().unwrap()[channel].frame_index
+    std::panic::catch_unwind(|| {
+        if channel >= NUM_CHANNELS {
+            return 0;
+        }
+        lock_registry().channels[channel].frame_index
+    })
+    .unwrap_or(0)
 }
 
-/// Ring size = loop_length + 1 (number of live layers), or 0 if unallocated.
-/// Tap uses this to map an offset onto a layer; 0 means "no buffer yet".
+/// Ring size = `loop_length + 1` (number of live layers), or 0 if unallocated.
 #[no_mangle]
 pub extern "C" fn dc_buf_size(channel: usize) -> u32 {
-    if channel >= NUM_CHANNELS {
-        return 0;
-    }
-    REGISTRY.lock().unwrap()[channel]
-        .buffer
-        .as_ref()
-        .map_or(0, |b| b.loop_length + 1)
+    std::panic::catch_unwind(|| {
+        if channel >= NUM_CHANNELS {
+            return 0;
+        }
+        lock_registry().channels[channel]
+            .buffer
+            .as_ref()
+            .map_or(0, |b| b.loop_length + 1)
+    })
+    .unwrap_or(0)
 }
 
-/// Allocate a cleared RGBA16F 2D texture array of `BUFFER_DEPTH` layers. Returns
-/// the texture name, or 0 on GL error. Float storage removes the 8-bit banding in
-/// the (linear-blended) feedback tail and holds values with headroom; over-unity
-/// still can't persist across laps because the loop clips at Resolume's host FBO
-/// (see DEFER-FLOAT). The Write sizes the tape by its TAPE_SCALE, now 1.0, so a
-/// full 120-layer tape is ~2 GB/channel at 1080p. FBOs are NOT created here —
-/// each plugin owns its own FBO and attaches this texture's layers to it, so only
-/// the (process-shared) texture name crosses the DLL boundary.
+/// Allocate a cleared RGBA16F 2D texture array of `BUFFER_DEPTH` layers, or 0 on GL error.
 fn alloc_buffer(width: u32, height: u32) -> GLuint {
+    if width == 0 || height == 0 {
+        return 0;
+    }
+    drain_gl_errors();
+
+    // SAFETY: Invoked only on the active GL thread after `ensure_gl()` succeeds.
     unsafe {
+        let mut prev_array_tex: GLint = 0;
+        gl::GetIntegerv(gl::TEXTURE_BINDING_2D_ARRAY, &mut prev_array_tex);
+
         let mut tex: GLuint = 0;
         gl::GenTextures(1, &mut tex);
+        if tex == 0 {
+            return 0;
+        }
+
         gl::BindTexture(gl::TEXTURE_2D_ARRAY, tex);
         gl::TexImage3D(
             gl::TEXTURE_2D_ARRAY,
@@ -289,19 +477,45 @@ fn alloc_buffer(width: u32, height: u32) -> GLuint {
             gl::HALF_FLOAT,
             std::ptr::null(),
         );
+        let alloc_err = gl::GetError();
+        if alloc_err != gl::NO_ERROR {
+            gl::BindTexture(gl::TEXTURE_2D_ARRAY, prev_array_tex as GLuint);
+            gl::DeleteTextures(1, &tex);
+            tracing::error!(
+                gl_error = alloc_err,
+                width,
+                height,
+                depth = BUFFER_DEPTH,
+                "TexImage3D failed for delay-core buffer"
+            );
+            return 0;
+        }
+
         gl::TexParameteri(gl::TEXTURE_2D_ARRAY, gl::TEXTURE_MIN_FILTER, gl::LINEAR as i32);
         gl::TexParameteri(gl::TEXTURE_2D_ARRAY, gl::TEXTURE_MAG_FILTER, gl::LINEAR as i32);
-        gl::TexParameteri(gl::TEXTURE_2D_ARRAY, gl::TEXTURE_WRAP_S, gl::CLAMP_TO_EDGE as i32);
-        gl::TexParameteri(gl::TEXTURE_2D_ARRAY, gl::TEXTURE_WRAP_T, gl::CLAMP_TO_EDGE as i32);
-        gl::BindTexture(gl::TEXTURE_2D_ARRAY, 0);
+        gl::TexParameteri(
+            gl::TEXTURE_2D_ARRAY,
+            gl::TEXTURE_WRAP_S,
+            gl::CLAMP_TO_EDGE as i32,
+        );
+        gl::TexParameteri(
+            gl::TEXTURE_2D_ARRAY,
+            gl::TEXTURE_WRAP_T,
+            gl::CLAMP_TO_EDGE as i32,
+        );
+        gl::BindTexture(gl::TEXTURE_2D_ARRAY, prev_array_tex as GLuint);
 
-        // Clear every layer to black (TexImage3D with null leaves it undefined) so
-        // the first read never sees VRAM garbage. GPU-side, no CPU upload.
-        clear_texture_array(tex);
-
-        let err = gl::GetError();
-        if err != gl::NO_ERROR {
-            tracing::error!(gl_error = err, width, height, depth = BUFFER_DEPTH, "buffer allocation failed");
+        let cleared = clear_texture_array(tex);
+        let clear_err = gl::GetError();
+        if !cleared || clear_err != gl::NO_ERROR {
+            tracing::error!(
+                gl_error = clear_err,
+                cleared,
+                width,
+                height,
+                depth = BUFFER_DEPTH,
+                "buffer clear/completeness failed for delay-core"
+            );
             gl::DeleteTextures(1, &tex);
             return 0;
         }
@@ -309,42 +523,162 @@ fn alloc_buffer(width: u32, height: u32) -> GLuint {
     }
 }
 
-/// Clear every layer of the ring's 2D texture array to transparent black,
-/// GPU-side: an FBO + `glClear` per layer, no multi-GB CPU upload (120 layers of
-/// full-res 1080p RGBA16F would be ~2 GB to stream otherwise). Used on allocation and on any
-/// loop-length change (the modulus change scrambles the temporal mapping of every
-/// slot, so the whole tape must reseed).
-///
-/// Runs on the GL thread (inside `dc_frame_tick`'s draw path) and shares
-/// Resolume's context, so it saves and restores the only host state it disturbs:
-/// the bound framebuffer, the clear colour, and the scissor enable.
+/// Clear every layer of the ring's 2D texture array to transparent black, GPU-side.
+/// Saves and restores host `DRAW_FRAMEBUFFER`, `COLOR_CLEAR_VALUE`, `COLOR_WRITEMASK`,
+/// and `SCISSOR_TEST`, and verifies `GL_FRAMEBUFFER_COMPLETE`.
 ///
 /// # Safety
-/// A current GL context must exist and `tex` must be a `GL_TEXTURE_2D_ARRAY` with
-/// at least `BUFFER_DEPTH` layers.
-unsafe fn clear_texture_array(tex: GLuint) {
-    let mut prev_fbo: GLint = 0;
-    let mut prev_clear: [GLfloat; 4] = [0.0; 4];
-    gl::GetIntegerv(gl::FRAMEBUFFER_BINDING, &mut prev_fbo);
-    gl::GetFloatv(gl::COLOR_CLEAR_VALUE, prev_clear.as_mut_ptr());
-    let scissor_was_on = gl::IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
+/// A current GL context must exist and `tex` must be a non-zero `GL_TEXTURE_2D_ARRAY`
+/// with at least `BUFFER_DEPTH` layers.
+unsafe fn clear_texture_array(tex: GLuint) -> bool {
+    if tex == 0 {
+        return false;
+    }
 
-    let mut fbo: GLuint = 0;
-    gl::GenFramebuffers(1, &mut fbo);
-    gl::BindFramebuffer(gl::FRAMEBUFFER, fbo);
-    if scissor_was_on {
-        gl::Disable(gl::SCISSOR_TEST); // glClear is scissor-clipped; make sure it isn't
+    let mut prev_draw_fbo: GLint = 0;
+    let mut prev_clear: [GLfloat; 4] = [0.0; 4];
+    let mut prev_mask: [GLboolean; 4] = [gl::TRUE; 4];
+    // SAFETY: Caller guarantees an active GL context with loaded GL pointers.
+    unsafe {
+        gl::GetIntegerv(gl::DRAW_FRAMEBUFFER_BINDING, &mut prev_draw_fbo);
+        gl::GetFloatv(gl::COLOR_CLEAR_VALUE, prev_clear.as_mut_ptr());
+        gl::GetBooleanv(gl::COLOR_WRITEMASK, prev_mask.as_mut_ptr());
+        let scissor_was_on = gl::IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
+
+        let mut fbo: GLuint = 0;
+        gl::GenFramebuffers(1, &mut fbo);
+        if fbo == 0 {
+            return false;
+        }
+
+        gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, fbo);
+        if scissor_was_on {
+            gl::Disable(gl::SCISSOR_TEST);
+        }
+        gl::ColorMask(gl::TRUE, gl::TRUE, gl::TRUE, gl::TRUE);
+        gl::ClearColor(0.0, 0.0, 0.0, 0.0);
+
+        gl::FramebufferTextureLayer(
+            gl::DRAW_FRAMEBUFFER,
+            gl::COLOR_ATTACHMENT0,
+            tex,
+            0,
+            0,
+        );
+        let status = gl::CheckFramebufferStatus(gl::DRAW_FRAMEBUFFER);
+        let ok = if status == gl::FRAMEBUFFER_COMPLETE {
+            gl::Clear(gl::COLOR_BUFFER_BIT);
+            for layer in 1..BUFFER_DEPTH {
+                gl::FramebufferTextureLayer(
+                    gl::DRAW_FRAMEBUFFER,
+                    gl::COLOR_ATTACHMENT0,
+                    tex,
+                    0,
+                    layer as i32,
+                );
+                gl::Clear(gl::COLOR_BUFFER_BIT);
+            }
+            true
+        } else {
+            false
+        };
+
+        gl::FramebufferTextureLayer(gl::DRAW_FRAMEBUFFER, gl::COLOR_ATTACHMENT0, 0, 0, 0);
+        gl::BindFramebuffer(gl::DRAW_FRAMEBUFFER, prev_draw_fbo as GLuint);
+        gl::DeleteFramebuffers(1, &fbo);
+        if scissor_was_on {
+            gl::Enable(gl::SCISSOR_TEST);
+        }
+        gl::ColorMask(prev_mask[0], prev_mask[1], prev_mask[2], prev_mask[3]);
+        gl::ClearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+        ok
     }
-    gl::ClearColor(0.0, 0.0, 0.0, 0.0);
-    for layer in 0..BUFFER_DEPTH {
-        gl::FramebufferTextureLayer(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, tex, 0, layer as i32);
-        gl::Clear(gl::COLOR_BUFFER_BIT);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abi_version_and_depth_are_stable() {
+        assert_eq!(dc_abi_version(), DC_ABI_VERSION);
+        assert_eq!(dc_buffer_depth(), 120);
     }
-    gl::FramebufferTextureLayer(gl::FRAMEBUFFER, gl::COLOR_ATTACHMENT0, 0, 0, 0);
-    gl::BindFramebuffer(gl::FRAMEBUFFER, prev_fbo as GLuint);
-    gl::DeleteFramebuffers(1, &fbo);
-    if scissor_was_on {
-        gl::Enable(gl::SCISSOR_TEST);
+
+    #[test]
+    fn cap_tape_dimensions_preserves_1080p_and_caps_4k_and_8k() {
+        // 1080p fits under 2 GiB at 120 layers (1.85 GiB) -> untouched.
+        let (w1080, h1080) =
+            cap_tape_dimensions(1920, 1080, BUFFER_DEPTH, 16384, MAX_CHANNEL_VRAM_BYTES);
+        assert_eq!((w1080, h1080), (1920, 1080));
+
+        // 4K (3840x2160) would be ~7.42 GiB -> scaled down under 2 GiB while keeping ~16:9.
+        let (w4k, h4k) =
+            cap_tape_dimensions(3840, 2160, BUFFER_DEPTH, 16384, MAX_CHANNEL_VRAM_BYTES);
+        let bytes_4k = (w4k as u128) * (h4k as u128) * 8 * (BUFFER_DEPTH as u128);
+        assert!(bytes_4k <= MAX_CHANNEL_VRAM_BYTES as u128);
+        assert!(w4k < 3840 && h4k < 2160);
+        let aspect = (w4k as f64) / (h4k as f64);
+        assert!((aspect - (16.0 / 9.0)).abs() < 0.02);
+
+        // GL_MAX_TEXTURE_SIZE limit is respected even when VRAM budget is huge.
+        let (wm, hm) = cap_tape_dimensions(8192, 4096, 2, 2048, u64::MAX);
+        assert_eq!((wm, hm), (2048, 1024));
+
+        // Zero and extreme u32::MAX inputs never overflow or panic.
+        assert_eq!(cap_tape_dimensions(0, 1080, BUFFER_DEPTH, 4096, MAX_CHANNEL_VRAM_BYTES), (0, 0));
+        let (wmax, hmax) =
+            cap_tape_dimensions(u32::MAX, u32::MAX, BUFFER_DEPTH, 16384, MAX_CHANNEL_VRAM_BYTES);
+        let bytes_max = (wmax as u128) * (hmax as u128) * 8 * (BUFFER_DEPTH as u128);
+        assert!(bytes_max <= MAX_CHANNEL_VRAM_BYTES as u128);
     }
-    gl::ClearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3]);
+
+    #[test]
+    fn release_queues_texture_for_deferred_gl_delete_and_oob_is_safe() {
+        // Out-of-bounds channel calls are safe no-ops.
+        dc_acquire(99);
+        dc_release(99);
+        assert_eq!(dc_tex(99), 0);
+        assert_eq!(dc_tex_width(99), 0);
+        assert_eq!(dc_tex_height(99), 0);
+        assert_eq!(dc_buf_size(99), 0);
+        assert_eq!(dc_frame_index(99), 0);
+        assert_eq!(dc_frame_tick(99, 10, 0, 0, 1), 0);
+
+        // Simulate an allocated buffer on channel 1 and verify final dc_release queues deletion.
+        dc_acquire(1);
+        {
+            let mut reg = lock_registry();
+            reg.channels[1].buffer = Some(Buffer {
+                texture_array: 4242,
+                loop_length: 10,
+                width: 64,
+                height: 64,
+            });
+        }
+        assert_eq!(dc_tex(1), 4242);
+        assert_eq!(dc_tex_width(1), 64);
+        assert_eq!(dc_tex_height(1), 64);
+        dc_release(1);
+        assert_eq!(dc_tex(1), 0);
+        {
+            let mut reg = lock_registry();
+            assert!(reg.pending_delete.contains(&4242));
+            reg.pending_delete.retain(|&id| id != 4242);
+        }
+    }
+
+    #[test]
+    fn poisoned_mutex_recovers_without_panicking() {
+        let m = std::sync::Arc::new(Mutex::new(7u32));
+        let m2 = std::sync::Arc::clone(&m);
+        let _ = std::thread::spawn(move || {
+            let _guard = m2.lock();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(m.is_poisoned());
+        let recovered = m.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(*recovered, 7);
+    }
 }

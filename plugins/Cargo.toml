@@ -27,4 +27,4 @@ tracing = { version = "0.1.40", features = ["log"] }
 
 [profile.release]
 debug = false
-panic = "abort"
+panic = "unwind"

@@ -2,6 +2,8 @@
 name = "transform-3d"
 version = "0.1.0"
 edition = "2021"
+license = "CC0-1.0"
+publish = false
 
 [lib]
 crate-type = ["cdylib"]
@@ -9,5 +11,5 @@ crate-type = ["cdylib"]
 [dependencies]
 ffgl-core = { workspace = true }
 gl = { workspace = true }
-gl_loader = { workspace = true }
+pluglib = { path = "../pluglib" }
 tracing = { workspace = true }

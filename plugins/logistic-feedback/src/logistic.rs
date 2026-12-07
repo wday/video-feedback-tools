@@ -1,7 +1,9 @@
-use gl::types::*;
-
 use ffgl_core::handler::simplified::SimpleFFGLInstance;
 use ffgl_core::{FFGLData, GLInput};
+
+use pluglib::{
+    ensure_gl_loaded, extract_valid_input_texture, passthrough_blit, GlStateGuard,
+};
 
 use crate::params::{self, LogisticParams, NUM_PARAMS};
 use crate::shader::LogisticShader;
@@ -9,70 +11,62 @@ use crate::shader::LogisticShader;
 pub struct LogisticFeedback {
     params: LogisticParams,
     shader: Option<LogisticShader>,
+    shader_failed: bool,
 }
 
 impl SimpleFFGLInstance for LogisticFeedback {
-    fn new(inst_data: &FFGLData) -> Self {
-        gl_loader::init_gl();
-        gl::load_with(|s| gl_loader::get_proc_address(s).cast());
-        let _ = inst_data;
-
+    fn new(_inst_data: &FFGLData) -> Self {
         Self {
             params: LogisticParams::new(),
             shader: None,
+            shader_failed: false,
         }
     }
 
     fn draw(&mut self, _data: &FFGLData, frame_data: GLInput) {
-        if self.shader.is_none() {
-            self.shader = Some(LogisticShader::new());
+        let Some(tex_in) = extract_valid_input_texture(&frame_data) else {
+            return;
+        };
+        if !ensure_gl_loaded() {
+            return;
         }
 
-        let (input_tex, uv_scale) = if !frame_data.textures.is_empty() {
-            let t = &frame_data.textures[0];
-            (
-                t.Handle as GLuint,
-                [
-                    t.Width as f32 / t.HardwareWidth as f32,
-                    t.Height as f32 / t.HardwareHeight as f32,
-                ],
-            )
-        } else {
-            unsafe {
-                gl::ClearColor(0.0, 0.0, 0.0, 1.0);
-                gl::Clear(gl::COLOR_BUFFER_BIT);
+        let guard = GlStateGuard::save_and_prepare();
+
+        if self.shader.is_none() && !self.shader_failed {
+            match LogisticShader::try_new() {
+                Ok(s) => {
+                    self.shader = Some(s);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "logistic-feedback shader init failed, latching passthrough: {err}"
+                    );
+                    self.shader_failed = true;
+                }
             }
+        }
+
+        let Some(shader) = self.shader.as_ref() else {
+            passthrough_blit(
+                tex_in.handle,
+                tex_in.width,
+                tex_in.height,
+                guard.host_draw_fbo(),
+                guard.host_viewport(),
+            );
             return;
         };
 
-        // Save host GL state
-        let scissor_was_on;
-        let blend_was_on;
-        let depth_was_on;
-        unsafe {
-            scissor_was_on = gl::IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
-            blend_was_on = gl::IsEnabled(gl::BLEND) == gl::TRUE;
-            depth_was_on = gl::IsEnabled(gl::DEPTH_TEST) == gl::TRUE;
-            gl::Disable(gl::SCISSOR_TEST);
-            gl::Disable(gl::BLEND);
-            gl::Disable(gl::DEPTH_TEST);
-        }
-
-        self.shader.as_ref().unwrap().render(
-            input_tex,
+        shader.render(
+            tex_in.handle,
             self.params.r(),
             self.params.sensitivity(),
             self.params.spatial_mode(),
             self.params.dry_wet(),
-            uv_scale,
+            tex_in.texel,
+            tex_in.uv_scale,
         );
-
-        // Restore host GL state
-        unsafe {
-            if scissor_was_on { gl::Enable(gl::SCISSOR_TEST); }
-            if blend_was_on { gl::Enable(gl::BLEND); }
-            if depth_was_on { gl::Enable(gl::DEPTH_TEST); }
-        }
     }
 
     fn num_params() -> usize {
