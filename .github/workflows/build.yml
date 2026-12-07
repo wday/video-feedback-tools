@@ -6,8 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   build:
+    permissions:
+      contents: read
     strategy:
       matrix:
         include:
@@ -19,31 +24,48 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
-      - name: Fix submodule URL (SSH → HTTPS for CI)
+      - name: Initialize submodules over HTTPS
+        shell: bash
         run: |
+          set -euo pipefail
           git config --file .gitmodules submodule.vendor/ffgl-rs.url https://github.com/wday/ffgl-rs.git
           git submodule sync
           git submodule update --init --recursive
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Ensure Rust stable toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
 
-      - name: Install LLVM (Windows)
+      - name: Configure pinned LLVM for bindgen (Windows)
         if: matrix.platform == 'windows'
-        run: choco install llvm -y
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvmBin\libclang.dll")) {
+            choco install llvm --version=18.1.8 -y --no-progress
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $llvmBin
+          Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$llvmBin"
 
       - name: Build ISF plugins
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p isf-out
           ROOT="$(pwd)"
           cd vendor/ffgl-rs
           python3 "$ROOT/scripts/list-plugins.py" --type isf --format build | tr -d '\r' | while IFS='|' read -r NAME SHADER DLL; do
             echo "==> Building ISF plugin: $NAME ($SHADER)"
             ISF_SOURCE="$ROOT/$SHADER" ISF_NAME="$NAME" cargo build --release -p ffgl-isf
-            # Copy immediately — each ISF build overwrites the same output binary
             if [[ "$OSTYPE" == "darwin"* ]]; then
               cp target/release/libffgl_isf.dylib "$ROOT/isf-out/$DLL"
             else
@@ -55,6 +77,7 @@ jobs:
       - name: Build Rust plugins
         shell: bash
         run: |
+          set -euo pipefail
           cd plugins
           python3 ../scripts/list-plugins.py --type rust --format build | tr -d '\r' | while IFS='|' read -r NAME CRATE DLL; do
             echo "==> Building Rust plugin: $NAME (crate: $CRATE)"
@@ -65,35 +88,35 @@ jobs:
         if: matrix.platform == 'windows'
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p artifacts
           python3 scripts/list-plugins.py --format package --platform windows | tr -d '\r' | while IFS='|' read -r NAME BUNDLE DLL SRC; do
-            if [ -f "$SRC" ]; then
-              cp "$SRC" "artifacts/$DLL"
-              echo "==> Packaged: artifacts/$DLL"
-            else
-              echo "==> WARNING: $SRC not found, skipping $DLL"
+            if [ ! -f "$SRC" ]; then
+              echo "==> ERROR: $SRC not found for $DLL" >&2
+              exit 1
             fi
+            cp "$SRC" "artifacts/$DLL"
+            echo "==> Packaged: artifacts/$DLL"
           done
 
       - name: Package artifacts (macOS)
         if: matrix.platform == 'macos'
         shell: bash
         run: |
-          mkdir -p artifacts
+          set -euo pipefail
+          mkdir -p artifacts build/macos "stage/Extra Effects"
           python3 scripts/list-plugins.py --format package --platform macos | tr -d '\r' | while IFS='|' read -r NAME BUNDLE DLL SRC; do
-            BUNDLE_DIR="artifacts/${BUNDLE}.bundle"
-            mkdir -p "$BUNDLE_DIR/Contents/MacOS"
-            if [ -f "$SRC" ]; then
-              cp "$SRC" "$BUNDLE_DIR/Contents/MacOS/$BUNDLE"
-              echo "==> Packaged: $BUNDLE_DIR"
-            else
-              echo "==> WARNING: $SRC not found, skipping $BUNDLE"
+            if [ ! -f "$SRC" ]; then
+              echo "==> ERROR: $SRC not found for $NAME" >&2
+              exit 1
             fi
+            cp "$SRC" "build/macos/${DLL%.dll}.dylib"
+            RESOLUME_DIR="$PWD/stage/Extra Effects" ./scripts/deploy-mac.sh "$NAME"
           done
-          cd artifacts && for d in *.bundle; do zip -r "${d%.bundle}-macos.zip" "$d"; done
+          (cd stage && zip -qry ../artifacts/video-feedback-tools-macos.zip "Extra Effects")
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ffgl-plugins-${{ matrix.platform }}
           path: artifacts/*
