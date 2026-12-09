@@ -36,6 +36,9 @@ ignore = false
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace crates are `publish = false` and use version-less `path` dependencies on each other
+# and on vendored `ffgl-core`; allow those without weakening the wildcard ban on registry deps.
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

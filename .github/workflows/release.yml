@@ -10,7 +10,9 @@ permissions:
 
 jobs:
   audit:
-    uses: ./.github/workflows/audit.yml
+    # Same-repo, same-commit reusable workflow. Kept as ./ (scripts/audit.sh's SHA-pin policy
+    # exempts only ./ paths); zizmor's alternative `$/` syntax is not adopted here.
+    uses: ./.github/workflows/audit.yml # zizmor: ignore[self-repository]
     permissions:
       contents: read
 
@@ -84,7 +86,7 @@ jobs:
         run: |
           set -euo pipefail
           cd plugins
-          python3 ../scripts/list-plugins.py --type rust --format build | tr -d '\r' | while IFS='|' read -r NAME CRATE DLL; do
+          python3 ../scripts/list-plugins.py --type rust --format build | tr -d '\r' | while IFS='|' read -r NAME CRATE _; do
             echo "==> Building Rust plugin: $NAME (crate: $CRATE)"
             cargo build --release -p "$CRATE"
           done
@@ -95,7 +97,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          python3 scripts/list-plugins.py --format package --platform windows | tr -d '\r' | while IFS='|' read -r NAME BUNDLE DLL SRC; do
+          python3 scripts/list-plugins.py --format package --platform windows | tr -d '\r' | while IFS='|' read -r _ _ DLL SRC; do
             if [ -f "$SRC" ]; then
               cp "$SRC" "dist/$DLL"
               echo "==> Packaged: dist/$DLL"
@@ -112,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist build/macos "stage/Extra Effects"
-          python3 scripts/list-plugins.py --format package --platform macos | tr -d '\r' | while IFS='|' read -r NAME BUNDLE DLL SRC; do
+          python3 scripts/list-plugins.py --format package --platform macos | tr -d '\r' | while IFS='|' read -r NAME _ DLL SRC; do
             if [ ! -f "$SRC" ]; then
               echo "==> ERROR: $SRC not found for $NAME" >&2
               exit 1

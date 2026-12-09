@@ -37,6 +37,7 @@ Every pull request, push to `main`, and release tag (`v*`) must pass the automat
 
 - **macOS binaries are ad-hoc signed, not Apple-notarized:** macOS Gatekeeper marks downloaded archives with `com.apple.quarantine`. Verify the release checksum and provenance attestation below **before** clearing quarantine, and run `xattr -dr com.apple.quarantine` only on the extracted archive folder — never blindly across your entire `Extra Effects` directory.
 - **Windows binaries are not Authenticode EV-signed:** SmartScreen may warn on freshly downloaded `.dll` files; verify `SHA256SUMS.txt` and GitHub build provenance first.
+- **ISF plugins are outside the strict Rust gate:** the six ISF plugins are built from `vendor/ffgl-rs` (`ffgl-isf` + `ffgl-glium`), which still contain `unwrap`/`expect`/`panic` call sites and are not covered by the strict `clippy` run. Release builds use `panic = "unwind"` and every `plugMain` call is wrapped in `catch_unwind`, so a panic there returns `FF_FAIL` to Resolume rather than aborting it, but those panic sites have not been eliminated. Their lockfile (`vendor/ffgl-rs/Cargo.lock`) is also not yet scanned by `cargo audit` / `cargo deny`.
 - **GPU hardware matrix:** Automated CI validates compilation, unit tests, and GLSL conformance, but does not run physical 4K live-show soak tests across NVIDIA, AMD, Intel, and Apple Silicon OpenGL drivers on every commit.
 
 ---

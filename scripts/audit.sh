@@ -156,7 +156,7 @@ if command -v npm >/dev/null 2>&1; then
     else
         # Distinguish offline/proxy-restricted environments from real vulnerabilities
         AUDIT_OUT="$(npm audit --prefix "$ROOT/preview" --audit-level=high 2>&1 || true)"
-        if echo "$AUDIT_OUT" | grep -qiE "ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EPERM|network|fetch failed|audit endpoint returned an error|not allowed by policy"; then
+        if grep -qiE "ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EPERM|network|fetch failed|audit endpoint returned an error|not allowed by policy" <<<"$AUDIT_OUT"; then
             echo "    [SKIP] npm audit skipped (offline / no network access to registry.npmjs.org)"
             SKIP_COUNT=$((SKIP_COUNT + 1))
         else

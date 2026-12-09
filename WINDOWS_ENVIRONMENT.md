@@ -107,17 +107,33 @@ shell.
 
 ### Build command (from WSL)
 
+Use the build script, which does the steps below for any registered plugin:
+
 ```bash
-cd /mnt/c && cmd.exe /c "pushd \\\\wsl\$\\Ubuntu\\home\\<you>\\dev\\video-feedback-tools\\vendor\\ffgl-rs && set PATH=C:\Users\<you>\scoop\apps\rustup\current\.cargo\bin;C:\Users\<you>\scoop\shims;%PATH% && set ISF_SOURCE=Z:\home\<you>\dev\video-feedback-tools\shaders\voronoi_reactive.fs && set ISF_NAME=voronoi_reactive && set CARGO_TARGET_DIR=C:\Users\<you>\.cargo-target\ffgl-rs && cargo build --release -p ffgl-isf"
+make build PLUGIN=voronoi_reactive
+```
+
+The equivalent manual command runs `cargo.exe` directly. It does not go through `cmd.exe /c`, so
+nothing in a path or display name is interpreted as a CMD metacharacter:
+
+```bash
+cd vendor/ffgl-rs
+WIN_USER=<you>
+PATH="/mnt/c/Users/$WIN_USER/scoop/apps/rustup/current/.cargo/bin:/mnt/c/Users/$WIN_USER/scoop/shims:$PATH" \
+CARGO_TARGET_DIR="C:\\Users\\$WIN_USER\\.cargo-target\\ffgl-rs" \
+ISF_SOURCE="$(wslpath -w ../../shaders/voronoi_reactive.fs)" \
+ISF_NAME="voronoi_reactive" \
+WSLENV="CARGO_TARGET_DIR:ISF_SOURCE:ISF_NAME" \
+cargo.exe build --release -p ffgl-isf
 ```
 
 ### Key details
 
-- **`pushd \\wsl$\Ubuntu\...`** maps the WSL filesystem to a drive letter (typically `Z:`), avoiding
-  CMD's lack of UNC path support as a current directory.
+- **`WSLENV`** forwards the listed variables from WSL to the Windows `cargo.exe` process. The values
+  above are already Windows paths, so no `/p` translation flag is used.
 - **`CARGO_TARGET_DIR`** must be on the Windows filesystem (`C:\`). Building with the target dir on
-  the WSL filesystem (`Z:\`) causes a cargo dep-info parsing bug with backslash-terminated UNC paths.
-- **`ISF_SOURCE`** — absolute Windows path to the ISF shader file. Uses the `Z:` mapping from `pushd`.
+  the WSL filesystem causes a cargo dep-info parsing bug with backslash-terminated UNC paths.
+- **`ISF_SOURCE`** — absolute Windows path to the ISF shader file, from `wslpath -w`.
 - **`ISF_NAME`** — plugin display name in Resolume (max 16 chars). Omitting this causes the plugin to
   show a default name.
 - **`PATH`** must include the scoop rustup cargo bin and scoop shims (for `clang.dll`).

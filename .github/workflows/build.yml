@@ -79,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           cd plugins
-          python3 ../scripts/list-plugins.py --type rust --format build | tr -d '\r' | while IFS='|' read -r NAME CRATE DLL; do
+          python3 ../scripts/list-plugins.py --type rust --format build | tr -d '\r' | while IFS='|' read -r NAME CRATE _; do
             echo "==> Building Rust plugin: $NAME (crate: $CRATE)"
             cargo build --release -p "$CRATE"
           done
@@ -90,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          python3 scripts/list-plugins.py --format package --platform windows | tr -d '\r' | while IFS='|' read -r NAME BUNDLE DLL SRC; do
+          python3 scripts/list-plugins.py --format package --platform windows | tr -d '\r' | while IFS='|' read -r _ _ DLL SRC; do
             if [ ! -f "$SRC" ]; then
               echo "==> ERROR: $SRC not found for $DLL" >&2
               exit 1
@@ -105,7 +105,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p artifacts build/macos "stage/Extra Effects"
-          python3 scripts/list-plugins.py --format package --platform macos | tr -d '\r' | while IFS='|' read -r NAME BUNDLE DLL SRC; do
+          python3 scripts/list-plugins.py --format package --platform macos | tr -d '\r' | while IFS='|' read -r NAME _ DLL SRC; do
             if [ ! -f "$SRC" ]; then
               echo "==> ERROR: $SRC not found for $NAME" >&2
               exit 1
