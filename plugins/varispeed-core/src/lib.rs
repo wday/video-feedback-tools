@@ -3,7 +3,8 @@
 //! topology, **full-res RGBA16F** storage (VS-STORAGE) with per-channel VRAM capping.
 
 use gl::types::*;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// Exact C ABI version exported by `vc_abi_version`. `pluglib` requires an exact match
 /// before binding symbols so mismatched plugin/core builds fail closed to passthrough.
@@ -132,27 +133,42 @@ pub fn cap_tape_dimensions(
     (w, h)
 }
 
-fn ensure_gl() -> bool {
-    static GL_READY: OnceLock<bool> = OnceLock::new();
-    if gl::GenTextures::is_loaded()
+fn core_gl_symbols_loaded() -> bool {
+    gl::GenTextures::is_loaded()
+        && gl::DeleteTextures::is_loaded()
         && gl::TexImage3D::is_loaded()
         && gl::GenFramebuffers::is_loaded()
+        && gl::CheckFramebufferStatus::is_loaded()
+        && gl::FramebufferTextureLayer::is_loaded()
+        && gl::GetIntegerv::is_loaded()
         && gl::GetError::is_loaded()
-    {
+}
+
+/// Minimum interval between GL symbol-load attempts after a failed load.
+const GL_LOAD_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Load this DLL's own GL function pointers on the GL thread and verify required entry points.
+/// A failed load is retried at most every `GL_LOAD_RETRY_INTERVAL` rather than latched off, so
+/// a first call without a usable context does not disable the core until the host restarts.
+fn ensure_gl() -> bool {
+    static LAST_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
+    if core_gl_symbols_loaded() {
         return true;
     }
-    *GL_READY.get_or_init(|| {
-        gl_loader::init_gl();
-        gl::load_with(|s| gl_loader::get_proc_address(s).cast());
-        gl::GenTextures::is_loaded()
-            && gl::DeleteTextures::is_loaded()
-            && gl::TexImage3D::is_loaded()
-            && gl::GenFramebuffers::is_loaded()
-            && gl::CheckFramebufferStatus::is_loaded()
-            && gl::FramebufferTextureLayer::is_loaded()
-            && gl::GetIntegerv::is_loaded()
-            && gl::GetError::is_loaded()
-    })
+    let mut last = LAST_ATTEMPT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if core_gl_symbols_loaded() {
+        return true;
+    }
+    let now = Instant::now();
+    if last.is_some_and(|t| now.saturating_duration_since(t) < GL_LOAD_RETRY_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    gl_loader::init_gl();
+    gl::load_with(|s| gl_loader::get_proc_address(s).cast());
+    core_gl_symbols_loaded()
 }
 
 fn query_max_texture_size() -> u32 {
@@ -267,7 +283,6 @@ pub extern "C" fn vc_write_tick(channel: u32, width: u32, height: u32, frame_id:
             4096
         };
 
-        let mut old_realloc_tex: GLuint = 0;
         let record_idx = {
             let mut reg = lock_registry();
             let t = &mut reg.tapes[i];
@@ -295,8 +310,16 @@ pub extern "C" fn vc_write_tick(channel: u32, width: u32, height: u32, frame_id:
                     };
 
                     if !backoff_active {
+                        // Free the old tape BEFORE allocating its replacement, so a resize never
+                        // needs VRAM for both at once (up to 2x the per-channel cap).
                         if let Some(old) = t.buffer.take() {
-                            old_realloc_tex = old.texture_array;
+                            if old.texture_array != 0 {
+                                // SAFETY: `gl_ok` holds on the active GL thread and `old.texture_array`
+                                // is a live name owned solely by this registry entry.
+                                unsafe {
+                                    gl::DeleteTextures(1, &old.texture_array);
+                                }
+                            }
                         }
                         let tex = alloc_buffer(capped_w, capped_h);
                         if tex != 0 {
@@ -339,12 +362,6 @@ pub extern "C" fn vc_write_tick(channel: u32, width: u32, height: u32, frame_id:
             t.record_index
         };
 
-        if old_realloc_tex != 0 && gl_ok {
-            // SAFETY: Deleted outside `REGISTRY` lock on the active GL thread.
-            unsafe {
-                gl::DeleteTextures(1, &old_realloc_tex);
-            }
-        }
 
         record_idx
     })

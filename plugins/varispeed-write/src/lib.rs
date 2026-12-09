@@ -10,8 +10,8 @@ use ffgl_core::{FFGLData, GLInput};
 
 use params::{WriteParams, NUM_PARAMS};
 use pluglib::{
-    ensure_gl_loaded, extract_valid_input_texture, has_current_gl_context, passthrough_blit,
-    vc_api, FrameIdTracker, GlStateGuard, ValidTexture,
+    current_gl_context, ensure_gl_loaded, extract_valid_input_texture, is_gl_context_current,
+    passthrough_blit, vc_api, FrameIdTracker, GlStateGuard, ValidTexture,
 };
 use shader::WriteShaders;
 
@@ -22,6 +22,8 @@ pub struct VarispeedWrite {
     shaders: Option<WriteShaders>,
     shader_failed: bool,
     fbo: GLuint,
+    /// GL context `fbo` was created in; `Drop` deletes it only in that context.
+    fbo_ctx: Option<usize>,
     frame_tracker: FrameIdTracker,
     frame_count: u64,
     acquired_channel: u32,
@@ -135,6 +137,7 @@ impl SimpleFFGLInstance for VarispeedWrite {
             shaders: None,
             shader_failed: false,
             fbo: 0,
+            fbo_ctx: None,
             frame_tracker: FrameIdTracker::new(),
             frame_count: 0,
             acquired_channel: 0,
@@ -159,6 +162,7 @@ impl SimpleFFGLInstance for VarispeedWrite {
                     unsafe {
                         gl::GenFramebuffers(1, &mut self.fbo);
                     }
+                    self.fbo_ctx = current_gl_context();
                 }
                 Err(err) => {
                     tracing::error!(
@@ -237,8 +241,8 @@ impl Drop for VarispeedWrite {
         if let Some(vc) = vc_api() {
             (vc.release)(self.acquired_channel);
         }
-        if self.fbo != 0 && has_current_gl_context() {
-            // SAFETY: Verified an OpenGL context is current on this thread before `gl::DeleteFramebuffers`.
+        if self.fbo != 0 && is_gl_context_current(self.fbo_ctx) {
+            // SAFETY: Verified the creating OpenGL context is current on this thread before `gl::DeleteFramebuffers`.
             unsafe {
                 gl::DeleteFramebuffers(1, &self.fbo);
             }

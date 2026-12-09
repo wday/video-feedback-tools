@@ -3,8 +3,8 @@
 //! Responsibilities:
 //!   1. `api()` / `vc_api()` — fallible runtime loaders for `delay-core` and
 //!      `varispeed-core` with ABI version handshakes and clean passthrough degradation.
-//!   2. `ensure_gl_loaded()` & `has_current_gl_context()` — synchronized GL symbol
-//!      loading on the render thread and safe context checks before `Drop` deletes.
+//!   2. `ensure_gl_loaded()`, `current_gl_context()` & `is_gl_context_current()` — GL symbol
+//!      loading (retried, never latched off) and same-context checks before `Drop` deletes.
 //!   3. `GlStateGuard` — RAII save/restore of Resolume's shared OpenGL context state.
 //!   4. `QuadGeometry`, `ShaderProgram`, `OutputProgram`, `passthrough_blit`,
 //!      `extract_valid_input_texture`, and `FrameIdTracker`.
@@ -17,8 +17,8 @@ pub use vc_loader::{vc_api, VcApi, EXPECTED_VC_ABI_VERSION};
 
 use std::ffi::{c_void, CString};
 use std::ptr;
-use std::sync::OnceLock;
-use std::time::UNIX_EPOCH;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use ffgl_core::{FFGLData, GLInput};
 use gl::types::*;
@@ -46,10 +46,9 @@ pub(crate) fn core_dir(module: &std::path::Path) -> Option<&std::path::Path> {
     }
 }
 
-/// Returns `true` only if the calling thread currently has an active OpenGL context.
-/// Prevents `Drop` implementations from calling `gl::Delete*` off the GL thread or after
-/// context teardown (which crashes Windows NVIDIA/Intel ICDs and macOS CGL).
-pub fn has_current_gl_context() -> bool {
+/// Identity (address) of the OpenGL context current on the calling thread, or `None` if no
+/// context is current.
+pub fn current_gl_context() -> Option<usize> {
     #[cfg(target_os = "macos")]
     {
         #[link(name = "OpenGL", kind = "framework")]
@@ -58,7 +57,7 @@ pub fn has_current_gl_context() -> bool {
         }
         // SAFETY: `CGLGetCurrentContext` is a thread-safe query taking no arguments.
         let ctx = unsafe { CGLGetCurrentContext() };
-        !ctx.is_null() && gl::DeleteProgram::is_loaded()
+        (!ctx.is_null()).then_some(ctx as usize)
     }
 
     #[cfg(target_os = "windows")]
@@ -69,7 +68,7 @@ pub fn has_current_gl_context() -> bool {
         }
         // SAFETY: `wglGetCurrentContext` is a thread-safe Win32 query taking no arguments.
         let ctx = unsafe { wglGetCurrentContext() };
-        !ctx.is_null() && gl::DeleteProgram::is_loaded()
+        (!ctx.is_null()).then_some(ctx as usize)
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -81,32 +80,44 @@ pub fn has_current_gl_context() -> bool {
         // `RTLD_DEFAULT` is `0` (`NULL`) on glibc/musl Linux.
         const RTLD_DEFAULT: *mut c_void = ptr::null_mut();
 
-        if !gl::DeleteProgram::is_loaded() {
-            return false;
-        }
         // Probe EGL or GLX dynamically without adding a hard link-time dependency.
         // SAFETY: `RTLD_DEFAULT` lookup of standard zero-arg context query functions.
         unsafe {
             for sym_name in [c"eglGetCurrentContext", c"glXGetCurrentContext"] {
                 let fn_ptr = dlsym(RTLD_DEFAULT, sym_name.as_ptr());
                 if !fn_ptr.is_null() {
-                    let get_ctx =
-                        std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *mut c_void>(
-                            fn_ptr,
-                        );
-                    if !get_ctx().is_null() {
-                        return true;
+                    let get_ctx = std::mem::transmute::<
+                        *mut c_void,
+                        unsafe extern "C" fn() -> *mut c_void,
+                    >(fn_ptr);
+                    let ctx = get_ctx();
+                    if !ctx.is_null() {
+                        return Some(ctx as usize);
                     }
                 }
             }
         }
-        false
+        None
     }
 
     #[cfg(not(any(unix, target_os = "windows")))]
     {
-        false
+        None
     }
+}
+
+/// Returns `true` only if the calling thread currently has an active OpenGL context.
+pub fn has_current_gl_context() -> bool {
+    current_gl_context().is_some() && gl::DeleteProgram::is_loaded()
+}
+
+/// Returns `true` only if `ctx` (recorded via [`current_gl_context`] when a GL object was
+/// created) is the context current on this thread. `Drop` implementations gate `gl::Delete*`
+/// on this so a name is never deleted off the GL thread, after teardown, or inside an unrelated
+/// context where the same name may refer to a different object. A mismatch leaks the name
+/// instead, which is safe.
+pub fn is_gl_context_current(ctx: Option<usize>) -> bool {
+    ctx.is_some() && current_gl_context() == ctx && gl::DeleteProgram::is_loaded()
 }
 
 fn required_gl_symbols_loaded() -> bool {
@@ -142,23 +153,58 @@ fn required_gl_symbols_loaded() -> bool {
         && gl::DrawArrays::is_loaded()
 }
 
-/// Synchronously loads OpenGL function pointers once per plugin DSO on the GL render thread
-/// and verifies that all required OpenGL 3.2+ core symbols resolved non-null.
+/// Minimum interval between OpenGL symbol-load attempts after a failed load.
+pub const GL_LOAD_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+struct GlLoadState {
+    last_attempt: Option<Instant>,
+    logged_failure: bool,
+}
+
+/// Whether a new GL symbol-load attempt is due, given the time of the last failed attempt.
+#[inline]
+pub(crate) fn gl_load_retry_due(last_attempt: Option<Instant>, now: Instant) -> bool {
+    last_attempt.is_none_or(|t| now.saturating_duration_since(t) >= GL_LOAD_RETRY_INTERVAL)
+}
+
+/// Loads OpenGL function pointers for this plugin DSO on the GL render thread and verifies
+/// that all required OpenGL 3.2+ core symbols resolved non-null.
+///
+/// A failed load is retried at most every [`GL_LOAD_RETRY_INTERVAL`] rather than latched, so
+/// a first draw without a usable context does not disable the plugin until the host restarts.
+/// Loading only runs while the required symbols are missing, so it never rewrites the pointer
+/// table underneath a draw that is already using it.
 pub fn ensure_gl_loaded() -> bool {
-    static GL_INIT: OnceLock<bool> = OnceLock::new();
+    static GL_LOAD: Mutex<GlLoadState> = Mutex::new(GlLoadState {
+        last_attempt: None,
+        logged_failure: false,
+    });
     // Fast path (also supports headless EGL harnesses that pre-load `gl::load_with`).
     if required_gl_symbols_loaded() {
         return true;
     }
-    *GL_INIT.get_or_init(|| {
-        gl_loader::init_gl();
-        gl::load_with(|s| gl_loader::get_proc_address(s).cast());
-        let ok = required_gl_symbols_loaded();
-        if !ok {
-            tracing::error!("OpenGL 3.2+ core entry points missing; plugin cannot render");
-        }
-        ok
-    })
+    let mut state = GL_LOAD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if required_gl_symbols_loaded() {
+        return true;
+    }
+    let now = Instant::now();
+    if !gl_load_retry_due(state.last_attempt, now) {
+        return false;
+    }
+    state.last_attempt = Some(now);
+    gl_loader::init_gl();
+    gl::load_with(|s| gl_loader::get_proc_address(s).cast());
+    let ok = required_gl_symbols_loaded();
+    if !ok && !state.logged_failure {
+        tracing::error!(
+            "OpenGL 3.2+ core entry points missing; plugin cannot render (retrying every {}s)",
+            GL_LOAD_RETRY_INTERVAL.as_secs()
+        );
+        state.logged_failure = true;
+    }
+    ok
 }
 
 /// Validated non-zero input texture metadata extracted from `GLInput`.
@@ -214,20 +260,31 @@ pub fn extract_valid_input_texture(frame_data: &GLInput) -> Option<ValidTexture>
 
 /// Tracks per-frame barrier IDs across hosts that support `Op::SetTime` and hosts that do not.
 ///
-/// When `host_time` advances between `draw()` calls on an instance, uses `host_time` in whole
-/// milliseconds (so sibling Tap/Write instances share the host timestamp). If `host_time` stays
-/// unchanged on consecutive draws of the same instance, falls back to a tagged monotonic draw
-/// counter (`FALLBACK_FRAME_ID_TAG | tick`) so delay/varispeed rings never freeze.
+/// The frame ID is `host_time` in whole milliseconds, so sibling Tap/Write instances drawn in
+/// the same host frame share it, and a second draw of the same instance in one host frame
+/// (e.g. a clip preview plus the output) repeats it, which the cores' barriers de-duplicate
+/// so the ring advances once per host frame.
+///
+/// Only when `host_time` has not changed for [`HOST_TIME_STALL_DRAWS`] consecutive draws (a
+/// host that never calls `Op::SetTime`) does it switch to a tagged monotonic draw counter
+/// (`FALLBACK_FRAME_ID_TAG | tick`) so delay/varispeed rings never freeze. It returns to host
+/// timestamps as soon as `host_time` moves again.
 #[derive(Clone, Debug, Default)]
 pub struct FrameIdTracker {
     last_host_ms: Option<u64>,
+    stalled_draws: u32,
     local_tick: u64,
 }
+
+/// Consecutive draws with an unchanged `host_time` after which [`FrameIdTracker`] assumes the
+/// host is not driving `Op::SetTime` (~0.5 s at 60 fps).
+pub const HOST_TIME_STALL_DRAWS: u32 = 30;
 
 impl FrameIdTracker {
     pub const fn new() -> Self {
         Self {
             last_host_ms: None,
+            stalled_draws: 0,
             local_tick: 0,
         }
     }
@@ -243,13 +300,17 @@ impl FrameIdTracker {
 
     pub fn next_from_host_ms(&mut self, host_ms: u64) -> u64 {
         let clean_ms = host_ms & !FALLBACK_FRAME_ID_TAG;
-        self.local_tick = self.local_tick.wrapping_add(1);
-        let use_fallback = self.last_host_ms == Some(clean_ms);
-        self.last_host_ms = Some(clean_ms);
-        if use_fallback {
-            FALLBACK_FRAME_ID_TAG | (self.local_tick & !FALLBACK_FRAME_ID_TAG)
+        if self.last_host_ms == Some(clean_ms) {
+            self.stalled_draws = self.stalled_draws.saturating_add(1);
         } else {
+            self.last_host_ms = Some(clean_ms);
+            self.stalled_draws = 0;
+        }
+        if self.stalled_draws < HOST_TIME_STALL_DRAWS {
             clean_ms
+        } else {
+            self.local_tick = self.local_tick.wrapping_add(1);
+            FALLBACK_FRAME_ID_TAG | (self.local_tick & !FALLBACK_FRAME_ID_TAG)
         }
     }
 }
@@ -257,8 +318,11 @@ impl FrameIdTracker {
 /// RAII guard that snapshots and restores all OpenGL context state touched by any plugin
 /// or core (`DRAW_FRAMEBUFFER`, `READ_FRAMEBUFFER`, `VIEWPORT`, `CURRENT_PROGRAM`,
 /// `VERTEX_ARRAY_BINDING`, `ARRAY_BUFFER_BINDING`, `ACTIVE_TEXTURE`, `TEXTURE0`/`TEXTURE1`
-/// 2D + 2D_ARRAY bindings, `SCISSOR_TEST`, `BLEND`, `DEPTH_TEST`, `CULL_FACE`,
-/// `COLOR_WRITEMASK`, and `COLOR_CLEAR_VALUE`).
+/// 2D + 2D_ARRAY bindings, `TEXTURE0`/`TEXTURE1` sampler-object bindings, `SCISSOR_TEST`,
+/// `BLEND`, `DEPTH_TEST`, `CULL_FACE`, `COLOR_WRITEMASK`, and `COLOR_CLEAR_VALUE`).
+///
+/// Sampler objects bound by the host or another plugin on units 0/1 are unbound for the plugin's
+/// draw, since a bound sampler overrides the texture's own filter and wrap parameters.
 pub struct GlStateGuard {
     draw_fbo: GLint,
     read_fbo: GLint,
@@ -271,6 +335,8 @@ pub struct GlStateGuard {
     tex0_2d_array: GLint,
     tex1_2d: GLint,
     tex1_2d_array: GLint,
+    /// `Some([unit0, unit1])` sampler bindings when `glBindSampler` (GL 3.3+) is available.
+    samplers: Option<[GLint; 2]>,
     scissor_was_on: bool,
     blend_was_on: bool,
     depth_was_on: bool,
@@ -294,6 +360,8 @@ impl GlStateGuard {
         let mut tex0_2d_array: GLint = 0;
         let mut tex1_2d: GLint = 0;
         let mut tex1_2d_array: GLint = 0;
+        let mut sampler_units: [GLint; 2] = [0; 2];
+        let samplers_supported = gl::BindSampler::is_loaded();
         let mut color_mask: [GLboolean; 4] = [gl::TRUE; 4];
         let mut clear_color: [GLfloat; 4] = [0.0; 4];
 
@@ -310,12 +378,23 @@ impl GlStateGuard {
             gl::ActiveTexture(gl::TEXTURE0);
             gl::GetIntegerv(gl::TEXTURE_BINDING_2D, &mut tex0_2d);
             gl::GetIntegerv(gl::TEXTURE_BINDING_2D_ARRAY, &mut tex0_2d_array);
+            if samplers_supported {
+                gl::GetIntegerv(gl::SAMPLER_BINDING, &mut sampler_units[0]);
+            }
 
             gl::ActiveTexture(gl::TEXTURE1);
             gl::GetIntegerv(gl::TEXTURE_BINDING_2D, &mut tex1_2d);
             gl::GetIntegerv(gl::TEXTURE_BINDING_2D_ARRAY, &mut tex1_2d_array);
+            if samplers_supported {
+                gl::GetIntegerv(gl::SAMPLER_BINDING, &mut sampler_units[1]);
+            }
 
             gl::ActiveTexture(gl::TEXTURE0);
+
+            if samplers_supported {
+                gl::BindSampler(0, 0);
+                gl::BindSampler(1, 0);
+            }
 
             let scissor_was_on = gl::IsEnabled(gl::SCISSOR_TEST) == gl::TRUE;
             let blend_was_on = gl::IsEnabled(gl::BLEND) == gl::TRUE;
@@ -351,6 +430,7 @@ impl GlStateGuard {
                 tex0_2d_array,
                 tex1_2d,
                 tex1_2d_array,
+                samplers: samplers_supported.then_some(sampler_units),
                 scissor_was_on,
                 blend_was_on,
                 depth_was_on,
@@ -396,6 +476,11 @@ impl Drop for GlStateGuard {
             gl::ActiveTexture(gl::TEXTURE0);
             gl::BindTexture(gl::TEXTURE_2D, self.tex0_2d.max(0) as GLuint);
             gl::BindTexture(gl::TEXTURE_2D_ARRAY, self.tex0_2d_array.max(0) as GLuint);
+
+            if let Some([s0, s1]) = self.samplers {
+                gl::BindSampler(0, s0.max(0) as GLuint);
+                gl::BindSampler(1, s1.max(0) as GLuint);
+            }
 
             if self.active_tex >= (gl::TEXTURE0 as GLint) {
                 gl::ActiveTexture(self.active_tex as GLenum);
@@ -502,6 +587,8 @@ pub const FS_OUTPUT: &str = include_str!("shaders/output.frag.glsl");
 pub struct QuadGeometry {
     vao: GLuint,
     vbo: GLuint,
+    /// GL context the VAO/VBO were created in; `Drop` deletes them only in that context.
+    ctx: Option<usize>,
 }
 
 impl Default for QuadGeometry {
@@ -536,7 +623,11 @@ impl QuadGeometry {
             gl::BindVertexArray(0);
             gl::BindBuffer(gl::ARRAY_BUFFER, 0);
         }
-        Self { vao, vbo }
+        Self {
+            vao,
+            vbo,
+            ctx: current_gl_context(),
+        }
     }
 
     pub fn setup_attrs(&self, program: GLuint) {
@@ -587,8 +678,8 @@ impl QuadGeometry {
 
 impl Drop for QuadGeometry {
     fn drop(&mut self) {
-        if has_current_gl_context() {
-            // SAFETY: Verified an OpenGL context is current on this thread before issuing deletes.
+        if is_gl_context_current(self.ctx) {
+            // SAFETY: Verified the creating OpenGL context is current on this thread before issuing deletes.
             unsafe {
                 if self.vbo != 0 {
                     gl::DeleteBuffers(1, &self.vbo);
@@ -604,6 +695,8 @@ impl Drop for QuadGeometry {
 /// A compiled + linked GLSL program (`VS_SRC` + fragment shader).
 pub struct ShaderProgram {
     pub program: GLuint,
+    /// GL context the program was linked in; `Drop` deletes it only in that context.
+    ctx: Option<usize>,
 }
 
 impl ShaderProgram {
@@ -629,7 +722,10 @@ impl ShaderProgram {
             gl::DeleteShader(vs);
             gl::DeleteShader(fs);
             let program = res?;
-            Ok(Self { program })
+            Ok(Self {
+                program,
+                ctx: current_gl_context(),
+            })
         }
     }
 
@@ -658,8 +754,8 @@ impl ShaderProgram {
 
 impl Drop for ShaderProgram {
     fn drop(&mut self) {
-        if self.program != 0 && has_current_gl_context() {
-            // SAFETY: Verified an OpenGL context is current on this thread before `gl::DeleteProgram`.
+        if self.program != 0 && is_gl_context_current(self.ctx) {
+            // SAFETY: Verified the linking OpenGL context is current on this thread before `gl::DeleteProgram`.
             unsafe {
                 gl::DeleteProgram(self.program);
             }
@@ -948,19 +1044,37 @@ mod tests {
     }
 
     #[test]
-    fn frame_id_tracker_advances_when_host_time_freezes() {
+    fn frame_id_tracker_repeats_id_for_double_draw_in_one_host_frame() {
+        // SetTime advancing normally; the instance is drawn twice per host frame (preview + output).
+        let mut t = FrameIdTracker::new();
+        for frame in 0..(HOST_TIME_STALL_DRAWS as u64 * 3) {
+            let ms = 1000 + frame * 16;
+            assert_eq!(t.next_from_host_ms(ms), ms);
+            assert_eq!(
+                t.next_from_host_ms(ms),
+                ms,
+                "second draw must reuse the frame id"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_id_tracker_falls_back_only_after_host_time_stalls() {
         let mut t1 = FrameIdTracker::new();
         let mut t2 = FrameIdTracker::new();
 
-        // Host never updates SetTime (frozen at 1000 ms): frame 0 uses 1000, frames 1+ advance in lockstep.
-        let a0 = t1.next_from_host_ms(1000);
-        let b0 = t2.next_from_host_ms(1000);
-        assert_eq!(a0, b0);
+        // Host never updates SetTime (frozen at 1000 ms): host id until the stall threshold.
+        for _ in 0..HOST_TIME_STALL_DRAWS {
+            assert_eq!(t1.next_from_host_ms(1000), 1000);
+            assert_eq!(t2.next_from_host_ms(1000), 1000);
+        }
 
+        // Past the threshold, ids advance every draw, in lockstep across instances started together.
         let a1 = t1.next_from_host_ms(1000);
         let b1 = t2.next_from_host_ms(1000);
         assert_eq!(a1, b1);
-        assert_ne!(a1, a0);
+        assert_ne!(a1, 1000);
+        assert_ne!(a1 & FALLBACK_FRAME_ID_TAG, 0);
 
         let a2 = t1.next_from_host_ms(1000);
         let b2 = t2.next_from_host_ms(1000);
@@ -969,14 +1083,38 @@ mod tests {
 
         // Once SetTime resumes advancing, tracker immediately switches back to host timestamps.
         assert_eq!(t1.next_from_host_ms(1016), 1016);
+        assert_eq!(t1.next_from_host_ms(1016), 1016);
         assert_eq!(t1.next_from_host_ms(1033), 1033);
+    }
+
+    #[test]
+    fn gl_load_retry_is_rate_limited_not_latched() {
+        let now = Instant::now();
+        assert!(gl_load_retry_due(None, now));
+        assert!(!gl_load_retry_due(Some(now), now));
+        assert!(gl_load_retry_due(Some(now), now + GL_LOAD_RETRY_INTERVAL));
+    }
+
+    #[test]
+    fn context_gate_rejects_missing_or_foreign_context() {
+        // No GL context is current in unit tests.
+        assert_eq!(current_gl_context(), None);
+        assert!(!is_gl_context_current(None));
+        assert!(!is_gl_context_current(Some(0xDEAD_BEEF)));
     }
 
     #[test]
     fn quad_and_shader_drop_without_gl_context_do_not_crash() {
         // Construct dummy handles without a GL context and ensure Drop skips gl::Delete*.
-        let q = QuadGeometry { vao: 1, vbo: 2 };
-        let s = ShaderProgram { program: 3 };
+        let q = QuadGeometry {
+            vao: 1,
+            vbo: 2,
+            ctx: Some(0xDEAD_BEEF),
+        };
+        let s = ShaderProgram {
+            program: 3,
+            ctx: Some(0xDEAD_BEEF),
+        };
         drop(q);
         drop(s);
     }

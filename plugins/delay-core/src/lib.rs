@@ -5,7 +5,8 @@
 //! `delay_core`, hence one `static REGISTRY` and one lock.
 
 use gl::types::*;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use delay_dsp::Ring;
 
@@ -124,28 +125,42 @@ pub fn cap_tape_dimensions(
     (w, h)
 }
 
-/// Load this DLL's own GL function pointers once on the GL thread and verify required entry points.
-fn ensure_gl() -> bool {
-    static GL_READY: OnceLock<bool> = OnceLock::new();
-    if gl::GenTextures::is_loaded()
+fn core_gl_symbols_loaded() -> bool {
+    gl::GenTextures::is_loaded()
+        && gl::DeleteTextures::is_loaded()
         && gl::TexImage3D::is_loaded()
         && gl::GenFramebuffers::is_loaded()
+        && gl::CheckFramebufferStatus::is_loaded()
+        && gl::FramebufferTextureLayer::is_loaded()
+        && gl::GetIntegerv::is_loaded()
         && gl::GetError::is_loaded()
-    {
+}
+
+/// Minimum interval between GL symbol-load attempts after a failed load.
+const GL_LOAD_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Load this DLL's own GL function pointers on the GL thread and verify required entry points.
+/// A failed load is retried at most every `GL_LOAD_RETRY_INTERVAL` rather than latched off, so
+/// a first call without a usable context does not disable the core until the host restarts.
+fn ensure_gl() -> bool {
+    static LAST_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
+    if core_gl_symbols_loaded() {
         return true;
     }
-    *GL_READY.get_or_init(|| {
-        gl_loader::init_gl();
-        gl::load_with(|s| gl_loader::get_proc_address(s).cast());
-        gl::GenTextures::is_loaded()
-            && gl::DeleteTextures::is_loaded()
-            && gl::TexImage3D::is_loaded()
-            && gl::GenFramebuffers::is_loaded()
-            && gl::CheckFramebufferStatus::is_loaded()
-            && gl::FramebufferTextureLayer::is_loaded()
-            && gl::GetIntegerv::is_loaded()
-            && gl::GetError::is_loaded()
-    })
+    let mut last = LAST_ATTEMPT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if core_gl_symbols_loaded() {
+        return true;
+    }
+    let now = Instant::now();
+    if last.is_some_and(|t| now.saturating_duration_since(t) < GL_LOAD_RETRY_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    gl_loader::init_gl();
+    gl::load_with(|s| gl_loader::get_proc_address(s).cast());
+    core_gl_symbols_loaded()
 }
 
 fn query_max_texture_size() -> u32 {
@@ -273,7 +288,6 @@ pub extern "C" fn dc_frame_tick(
             4096
         };
 
-        let mut old_realloc_tex: GLuint = 0;
         let first_of_frame = {
             let mut reg = lock_registry();
             let ch = &mut reg.channels[channel];
@@ -302,8 +316,16 @@ pub extern "C" fn dc_frame_tick(
                     };
 
                     if !backoff_active {
+                        // Free the old tape BEFORE allocating its replacement, so a resize never
+                        // needs VRAM for both at once (up to 2x the per-channel cap).
                         if let Some(old) = ch.buffer.take() {
-                            old_realloc_tex = old.texture_array;
+                            if old.texture_array != 0 {
+                                // SAFETY: `gl_ok` holds on the active GL thread and `old.texture_array`
+                                // is a live name owned solely by this registry entry.
+                                unsafe {
+                                    gl::DeleteTextures(1, &old.texture_array);
+                                }
+                            }
                         }
                         let tex = alloc_buffer(capped_w, capped_h);
                         if tex != 0 {
@@ -362,12 +384,6 @@ pub extern "C" fn dc_frame_tick(
             first
         };
 
-        if old_realloc_tex != 0 && gl_ok {
-            // SAFETY: Deleted outside `REGISTRY` lock on the active GL thread.
-            unsafe {
-                gl::DeleteTextures(1, &old_realloc_tex);
-            }
-        }
 
         u32::from(first_of_frame)
     })

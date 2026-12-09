@@ -10,8 +10,8 @@ use ffgl_core::parameters::{
 use ffgl_core::{FFGLData, GLInput};
 
 use pluglib::{
-    ensure_gl_loaded, extract_valid_input_texture, has_current_gl_context, passthrough_blit,
-    GlStateGuard, QuadGeometry, ShaderProgram,
+    current_gl_context, ensure_gl_loaded, extract_valid_input_texture, is_gl_context_current,
+    passthrough_blit, GlStateGuard, QuadGeometry, ShaderProgram,
 };
 
 static VS_SRC: &str = include_str!("shaders/fullscreen.vert.glsl");
@@ -47,6 +47,8 @@ struct GpuState {
     loc_previous: GLint,
     loc_rate: GLint,
     loc_uv_scale: GLint,
+    /// GL context the FBO/textures are created in; `Drop` deletes them only in that context.
+    ctx: Option<usize>,
 }
 
 impl GpuState {
@@ -73,6 +75,7 @@ impl GpuState {
             loc_previous,
             loc_rate,
             loc_uv_scale,
+            ctx: current_gl_context(),
         })
     }
 
@@ -293,8 +296,8 @@ impl GpuState {
 
 impl Drop for GpuState {
     fn drop(&mut self) {
-        if has_current_gl_context() {
-            // SAFETY: Verified an OpenGL context is current on this thread before issuing deletes.
+        if is_gl_context_current(self.ctx) {
+            // SAFETY: Verified the creating OpenGL context is current on this thread before issuing deletes.
             unsafe {
                 if self.textures[0] != 0 || self.textures[1] != 0 {
                     gl::DeleteTextures(2, self.textures.as_ptr());

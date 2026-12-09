@@ -12,8 +12,8 @@ use ffgl_core::{FFGLData, GLInput};
 
 use params::{SyncMode, WriteParams, NUM_PARAMS};
 use pluglib::{
-    api, ensure_gl_loaded, extract_valid_input_texture, has_current_gl_context, passthrough_blit,
-    FrameIdTracker, GlStateGuard, ValidTexture,
+    api, current_gl_context, ensure_gl_loaded, extract_valid_input_texture, is_gl_context_current,
+    passthrough_blit, FrameIdTracker, GlStateGuard, ValidTexture,
 };
 use shader::WriteShaders;
 
@@ -24,6 +24,8 @@ pub struct DelayWrite {
     shaders: Option<WriteShaders>,
     shader_failed: bool,
     fbo: GLuint,
+    /// GL context `fbo` was created in; `Drop` deletes it only in that context.
+    fbo_ctx: Option<usize>,
     acquired_channel: usize,
     fps_estimate: f32,
     last_frame_time: Option<Instant>,
@@ -213,6 +215,7 @@ impl SimpleFFGLInstance for DelayWrite {
             shaders: None,
             shader_failed: false,
             fbo: 0,
+            fbo_ctx: None,
             acquired_channel: 0,
             fps_estimate: 60.0,
             last_frame_time: None,
@@ -245,6 +248,7 @@ impl SimpleFFGLInstance for DelayWrite {
                     unsafe {
                         gl::GenFramebuffers(1, &mut self.fbo);
                     }
+                    self.fbo_ctx = current_gl_context();
                 }
                 Err(err) => {
                     tracing::error!("delay-write shader init failed, latching passthrough: {err}");
@@ -325,8 +329,8 @@ impl Drop for DelayWrite {
         if let Some(core) = api() {
             (core.release)(self.acquired_channel);
         }
-        if self.fbo != 0 && has_current_gl_context() {
-            // SAFETY: Verified an OpenGL context is current on this thread before `gl::DeleteFramebuffers`.
+        if self.fbo != 0 && is_gl_context_current(self.fbo_ctx) {
+            // SAFETY: Verified the creating OpenGL context is current on this thread before `gl::DeleteFramebuffers`.
             unsafe {
                 gl::DeleteFramebuffers(1, &self.fbo);
             }
