@@ -129,6 +129,9 @@ jobs:
         with:
           name: release-${{ matrix.platform }}
           path: dist/*
+          # Only hands the binaries to the `release` job, which publishes them as release
+          # assets; don't keep a second public copy in the Actions tab.
+          retention-days: 1
 
   release:
     needs: [audit, build]

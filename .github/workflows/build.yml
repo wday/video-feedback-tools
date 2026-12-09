@@ -120,3 +120,7 @@ jobs:
         with:
           name: ffgl-plugins-${{ matrix.platform }}
           path: artifacts/*
+          # CI build outputs are for verifying that builds work, not distribution (that is
+          # tagged releases only). Keep them short-lived so untested binaries from every push
+          # to main are not publicly downloadable for the 90-day default.
+          retention-days: 7
